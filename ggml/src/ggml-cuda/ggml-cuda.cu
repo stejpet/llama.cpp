@@ -1216,6 +1216,30 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
 
     ggml_cuda_set_device(ctx->device);
 #ifdef GGML_USE_HIP
+    if (stride_tensor == size && n_copies > 1 && size > 0) {
+        std::lock_guard<std::mutex> lock(ctx->staged_mutex);
+        const size_t buf_cap = 2 * ggml_backend_cuda_buffer_context::staged_memcpy_chunk_size;
+        if (ctx->staged_host_buf == nullptr) {
+            ctx->staged_host_buf = (char *) ggml_cuda_host_malloc(buf_cap);
+        }
+        if (ctx->staged_host_buf != nullptr && size <= buf_cap) {
+            const size_t rows_per_batch = buf_cap / size;
+            const char * src_base = (const char *) data;
+            char * dst_base = (char *) tensor->data + offset;
+            size_t r = 0;
+            while (r < n_copies) {
+                const size_t batch_rows = std::min(rows_per_batch, n_copies - r);
+                const size_t batch_bytes = batch_rows * size;
+                for (size_t i = 0; i < batch_rows; ++i) {
+                    memcpy(ctx->staged_host_buf + i * size, src_base + (r + i) * stride_data, size);
+                }
+                CUDA_CHECK(cudaMemcpyAsync(dst_base + r * size, ctx->staged_host_buf, batch_bytes, cudaMemcpyHostToDevice, cudaStreamPerThread));
+                CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+                r += batch_rows;
+            }
+            return;
+        }
+    }
     if (size*n_copies >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
             ctx->memcpy_host_to_device_staged(
                 (char *) tensor->data + offset, stride_tensor,
@@ -1633,7 +1657,7 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
     GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
 
     const size_t n_backends = comm_ctx->backends.size();
-    GGML_ASSERT(n_backends == 2);
+    GGML_ASSERT(n_backends >= 2 && n_backends <= GGML_CUDA_MAX_DEVICES);
     GGML_ASSERT(tensors[0] != nullptr);
 
     const int64_t   ne   = ggml_nelements(tensors[0]);
@@ -2499,7 +2523,25 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    // Include batch/shape signature in the graph cache key so adaptive speculative decoding
+    // (e.g. MTP with p_min switching between n=1, 2, 3, 4 tokens) keeps separate captured
+    // HIP/CUDA graphs per batch size instead of destroying and re-capturing on every switch.
+    uint64_t h = (uintptr_t) cgraph->nodes[0];
+    h ^= (uint64_t) cgraph->n_nodes * 0x9e3779b97f4a7c15ULL;
+    const int n = cgraph->n_nodes;
+    const int idxs[4] = { 0, n / 4, n / 2, n > 0 ? n - 1 : 0 };
+    for (int idx : idxs) {
+        if (idx >= 0 && idx < n && cgraph->nodes[idx]) {
+            const ggml_tensor * t = cgraph->nodes[idx];
+            h ^= ((uint64_t) t->op << 56) ^ ((uint64_t) t->ne[0] << 32) ^ ((uint64_t) t->ne[1] << 16) ^ (uint64_t) t->ne[2];
+            h *= 0xbf58476d1ce4e5b9ULL;
+            h ^= h >> 31;
+        }
+    }
+    if (h == 0) {
+        h = 1;
+    }
+    return (const void *) (uintptr_t) h;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
@@ -2532,6 +2574,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         // [TAG_CONVERT_SCRATCH] the scratch is not a src of any node, but the captured kernels use its data
         if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(cgraph->nodes[i])) {
             prop.extra_data = scratch->data;
+        } else if ((cgraph->nodes[i]->op == GGML_OP_DSV4_HC_PRE || cgraph->nodes[i]->op == GGML_OP_UNARY) && cgraph->nodes[i]->extra != nullptr) {
+            const ggml_tensor * sc = (const ggml_tensor *) cgraph->nodes[i]->extra;
+            prop.extra_data = sc->data;
         }
 
         for (int j = 0; j < GGML_MAX_SRC; ++j) {

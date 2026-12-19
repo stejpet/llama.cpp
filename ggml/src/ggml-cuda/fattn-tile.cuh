@@ -224,8 +224,14 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 256, 256,  2, 256, 2, 128,  64)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 256, 256,  4, 256, 2,  64, 128)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 256, 256,  8, 256, 2,  64, 128)
-    GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 256, 256, 16, 256, 2,  32, 128)
-    GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 256, 256, 32, 256, 2,  32, 128)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 256, 256, 16, 256, 2,  32,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 256, 256, 32, 256, 2,  32,  32)
+
+    // Q8_0 KV at DKQ=DV=256 on gfx900: occ=2 caps VGPRs at 128 and causes 812 B/thread (404 instrs) of HBM scratch spills!
+    // occ=1 allows up to 256 VGPRs -> 0 scratch spills + larger nbatch_fa=64 (2x fewer barriers)!
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0, 256, 256,  8, 256, 1,  64,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0, 256, 256, 16, 256, 1,  32,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0, 256, 256, 32, 256, 1,  32,  64)
 
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 320, 256, 32, 512, 1, 128,  64)
 
@@ -1226,7 +1232,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
 #endif // GGML_USE_HIP
 
     if constexpr (max_cols >= 32) {
-        if (Q->ne[1] > 16/ncols2) {
+        if (Q->ne[1] > 16/ncols2 && (DKQ != 256 || DV != 256 || cc != GGML_CUDA_CC_VEGA)) {
             constexpr int cols_per_block = 32;
             const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (type_K, type_V, DKQ, DV, cols_per_block, cc) / warp_size;
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);

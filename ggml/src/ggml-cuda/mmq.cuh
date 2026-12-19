@@ -515,6 +515,12 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
+#if defined(__gfx900__) && defined(GGML_MMQ_Q6_K_VEGA_FP16)
+    if constexpr (type == GGML_TYPE_Q6_K && !has_fusion && I == 64 && nwarps == 4 && J <= 24) {
+        mul_mat_q6_K_vega_fp16_loop<J, fallback>(
+            x, offset_x, y, data_mul_mat_q, sum, stride_row_x, ncols_y, tile_x_i_max, kb0_start, kb0_stop);
+    } else
+#endif
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
         {

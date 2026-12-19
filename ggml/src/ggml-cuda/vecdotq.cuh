@@ -648,9 +648,17 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
             const int vil = (vl[j] >> (4*i)) & 0x0F0F0F0F;
             const int vih = ((vh[j] >> (4*i)) << 4) & 0x30303030;
 
+#if defined(GGML_USE_HIP) && (defined(__gfx900__) || defined(RDNA1))
+            // Sign-extend 6-bit [0..63] - 32 -> signed int8 [-32..31] in 1 dp4a instead of 2
+            const uint32_t q6_u = (uint32_t)(vil | vih);
+            const uint32_t q6_m = (~q6_u) & 0x20202020u;
+            const int      q6_s = (int)((q6_u & 0x1F1F1F1Fu) | q6_m | (q6_m << 1) | (q6_m << 2));
+            sumi = ggml_cuda_dp4a(q6_s, u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi);
+#else
             // (vil | vih) - 32 for each byte, the - 32 is done by the second dp4a
             sumi = ggml_cuda_dp4a(vil | vih,  u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
             sumi = ggml_cuda_dp4a(0xE0E0E0E0, u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi);
+#endif
         }
 
         sumf += d8[i] * (sumi * sc);

@@ -308,6 +308,20 @@ __global__ void topk_moe_cuda(const float *         logits,
                 }
             }
 
+#if defined(GGML_USE_HIP)
+            {
+                const float wmax = warp_reduce_max<warp_size>(max_val);
+                const ggml_cuda_thread_mask_t eq_mask = ggml_cuda_ballot(max_val == wmax);
+                const int win_lane = (sizeof(ggml_cuda_thread_mask_t) == 8)
+                    ? (__ffsll((unsigned long long) eq_mask) - 1)
+                    : (__ffs((unsigned int) eq_mask) - 1);
+                max_val = wmax;
+                max_expert = ggml_cuda_shfl(max_expert, win_lane, warp_size);
+                if ((int) threadIdx.x == win_lane) {
+                    wt[max_expert / warp_size] = -INFINITY;
+                }
+            }
+#else
 #pragma unroll
             for (int mask = warp_size / 2; mask > 0; mask /= 2) {
                 const float val    = ggml_cuda_shfl_xor(max_val, mask, warp_size);
@@ -321,6 +335,7 @@ __global__ void topk_moe_cuda(const float *         logits,
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
                 wt[max_expert / warp_size] = -INFINITY;
             }
+#endif
         }
 
         if ((k & (warp_size - 1)) == threadIdx.x) {

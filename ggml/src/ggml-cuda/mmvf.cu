@@ -579,6 +579,77 @@ static void mul_mat_vec_f_switch_fusion(
 
 }
 
+
+#if defined(GGML_USE_HIP)
+// Fast wave64 zero-LDS 16-byte vectorized mat-vec for F32 (float4) and BF16 (uint4 = 8x BF16).
+template <typename T, int ncols_dst, int nwarps_y>
+__launch_bounds__(64 * nwarps_y, 4)
+static __global__ void mul_mat_vec_f_wave64_vec4(
+        const T * __restrict__ x,
+        const float * __restrict__ y,
+        float * __restrict__ dst,
+        const int ncols,
+        const int nrows,
+        const int stride_row,
+        const int stride_col_y,
+        const int stride_col_dst) {
+    const int row  = blockIdx.x * nwarps_y + threadIdx.y;
+    const int lane = threadIdx.x;
+    if (row >= nrows) {
+        return;
+    }
+
+    float sum[ncols_dst];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        sum[j] = 0.0f;
+    }
+
+    if constexpr (std::is_same_v<T, float>) {
+        const float4 * x4 = reinterpret_cast<const float4 *>(x + (int64_t) row * stride_row);
+        const int n4 = ncols >> 2;
+        for (int i = lane; i < n4; i += 64) {
+            const float4 xv = x4[i];
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const float4 yv = reinterpret_cast<const float4 *>(y + (int64_t) j * stride_col_y)[i];
+                sum[j] += xv.x * yv.x + xv.y * yv.y + xv.z * yv.z + xv.w * yv.w;
+            }
+        }
+    } else if constexpr (std::is_same_v<T, nv_bfloat16>) {
+        const uint4 * x8 = reinterpret_cast<const uint4 *>(x + (int64_t) row * stride_row);
+        const int n8 = ncols >> 3;
+        for (int i = lane; i < n8; i += 64) {
+            const uint4 xv = x8[i];
+            const float f0 = __uint_as_float((xv.x & 0xFFFFu) << 16);
+            const float f1 = __uint_as_float( xv.x & 0xFFFF0000u);
+            const float f2 = __uint_as_float((xv.y & 0xFFFFu) << 16);
+            const float f3 = __uint_as_float( xv.y & 0xFFFF0000u);
+            const float f4 = __uint_as_float((xv.z & 0xFFFFu) << 16);
+            const float f5 = __uint_as_float( xv.z & 0xFFFF0000u);
+            const float f6 = __uint_as_float((xv.w & 0xFFFFu) << 16);
+            const float f7 = __uint_as_float( xv.w & 0xFFFF0000u);
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const float4 * y4 = reinterpret_cast<const float4 *>(y + (int64_t) j * stride_col_y);
+                const float4 yv0 = y4[2 * i];
+                const float4 yv1 = y4[2 * i + 1];
+                sum[j] += f0 * yv0.x + f1 * yv0.y + f2 * yv0.z + f3 * yv0.w
+                        + f4 * yv1.x + f5 * yv1.y + f6 * yv1.z + f7 * yv1.w;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        sum[j] = warp_reduce_sum<64, true>(sum[j]);
+        if (lane == 0) {
+            dst[(int64_t) j * stride_col_dst + row] = sum[j];
+        }
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
 template <typename T, typename type_acc, int ncols_dst, bool is_multi_token_id = false, typename T_y = float, typename T_dst = float>
 void launch_mul_mat_vec_f_cuda(
         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, T_dst * dst,
@@ -639,6 +710,27 @@ void launch_mul_mat_vec_f_cuda(
 #endif // !defined(GGML_USE_HIP)
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
+
+#if defined(GGML_USE_HIP)
+    if constexpr ((std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>) &&
+                  std::is_same_v<T_y, float> && std::is_same_v<T_dst, float> &&
+                  !is_multi_token_id && ncols_dst >= 1 && ncols_dst <= 4) {
+        constexpr int align_elems = std::is_same_v<T, float> ? 4 : 8;
+        if (warp_size == 64 && !ids && !has_fusion &&
+                nchannels_dst == 1 && nsamples_or_ntokens == 1 &&
+                (ncols % (64 * align_elems)) == 0 &&
+                (stride_row % align_elems) == 0 &&
+                (stride_col_y % align_elems) == 0 &&
+                (((uintptr_t) x & 0xF) == 0) && (((uintptr_t) y & 0xF) == 0)) {
+            constexpr int nwarps_y = 4;
+            const dim3 grid_dims((nrows + nwarps_y - 1) / nwarps_y, 1, 1);
+            mul_mat_vec_f_wave64_vec4<T, ncols_dst, nwarps_y><<<grid_dims, dim3(64, nwarps_y, 1), 0, stream>>>(
+                x, y, dst, (int) ncols, (int) nrows, (int) stride_row, (int) stride_col_y, (int) stride_col_dst);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+#endif // defined(GGML_USE_HIP)
 
     const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
     const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);

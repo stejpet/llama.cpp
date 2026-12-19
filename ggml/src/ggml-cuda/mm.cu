@@ -236,6 +236,43 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                                            (const float *) src1_ptr, s11,
                     (const float *) beta,  (float       *)  dst_ptr, ldc));
     } else if (ne12 == 1 && ne13 == 1) {
+#if defined(GGML_USE_HIP)
+        if (compute_type == GGML_TYPE_F16 && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VEGA && ne11 >= 64 &&
+                ne01 > 8192) {
+            // Work around gfx900 rocBLAS Tensile slow 1-wave fallbacks:
+            // - M=12288 -> MT32x32x16 (5.7 TFLOPS) -> chunk by 4096 to hit MT128x64x16/MT128x128x16
+            // - M=260 (hc_*_down_inject) -> MT16x16x24 (277ms) -> split into 256 + 4 to hit fast MT64x64/MT128x64!
+            const size_t dst_elem_sz = (cu_data_type == CUDA_R_32F) ? sizeof(float) : sizeof(cuda_t);
+            const int64_t m_aligned = (ne01 / 64) * 64;
+            const int64_t m_chunk = 4096;
+            for (int64_t m0 = 0; m0 < m_aligned; m0 += m_chunk) {
+                const int64_t m_cur = std::min(m_chunk, m_aligned - m0);
+                const void * a_ptr = (const char *) src0_ptr + (size_t) m0 * s01 * sizeof(cuda_t);
+                void       * c_ptr = (      char *) dst_ptr  + (size_t) m0 * dst_elem_sz;
+                CUBLAS_CHECK(
+                    cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                            m_cur, ne11, ne10,
+                            alpha, a_ptr,    cu_data_type_a, s01,
+                                   src1_ptr, cu_data_type_b, s11,
+                            beta,  c_ptr,    cu_data_type,   ldc,
+                            cu_compute_type,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+            if (m_aligned < ne01) {
+                const int64_t m_rem = ne01 - m_aligned;
+                const void * a_ptr = (const char *) src0_ptr + (size_t) m_aligned * s01 * sizeof(cuda_t);
+                void       * c_ptr = (      char *) dst_ptr  + (size_t) m_aligned * dst_elem_sz;
+                CUBLAS_CHECK(
+                    cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                            m_rem, ne11, ne10,
+                            alpha, a_ptr,    cu_data_type_a, s01,
+                                   src1_ptr, cu_data_type_b, s11,
+                            beta,  c_ptr,    cu_data_type,   ldc,
+                            cu_compute_type,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+        } else
+#endif
         CUBLAS_CHECK(
             cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                     ne01, ne11, ne10,

@@ -1,6 +1,8 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "unary.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
 #include "convert.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
@@ -244,7 +246,73 @@ void ggml_cuda_op_gelu_quick(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     ggml_cuda_op_unary<op_gelu_quick>(ctx, dst);
 }
 
+
+static __global__ void silu_f32_q8_1_kernel(
+        const float * __restrict__ src,
+        float * __restrict__ dst,
+        block_q8_1 * __restrict__ q8_dst,
+        const int64_t ne0,
+        const int64_t s01,
+        const int64_t d01,
+        const int64_t q8_stride_row) {
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t ir = blockIdx.y;
+    const bool valid = i0 < ne0;
+
+    float val = 0.0f;
+    if (valid) {
+        const float x = src[ir * s01 + i0];
+        val = x / (1.0f + __expf(-x));
+        dst[ir * d01 + i0] = val;
+    }
+
+    float amax = warp_reduce_max<32>(fabsf(val));
+    const float d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(val / d);
+    const int sum = warp_reduce_sum<32>((int) q);
+
+    if (valid) {
+        block_q8_1 * b = q8_dst + ir * q8_stride_row + (i0 >> 5);
+        b->qs[i0 & 31] = q;
+        if ((i0 & 31) == 0) {
+            b->ds = make_half2(d, d * sum);
+        }
+    }
+
+    const int64_t nb_valid = ne0 >> 5;
+    if (blockIdx.x == 0 && nb_valid < q8_stride_row) {
+        for (int64_t ib = nb_valid + threadIdx.x; ib < q8_stride_row; ib += blockDim.x) {
+            block_q8_1 * b = q8_dst + ir * q8_stride_row + ib;
+            b->ds = make_half2(0.0f, 0.0f);
+            reinterpret_cast<int4 *>(b->qs)[0] = make_int4(0, 0, 0, 0);
+            reinterpret_cast<int4 *>(b->qs)[1] = make_int4(0, 0, 0, 0);
+        }
+    }
+}
+
 void ggml_cuda_op_silu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    ggml_tensor * scratch = (dst->op == GGML_OP_UNARY && dst->extra != nullptr) ? (ggml_tensor *) dst->extra : nullptr;
+    if (scratch != nullptr && ctx.curr_stream_no == 0 &&
+            src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            src0->nb[0] == sizeof(float) && ggml_is_contiguous(dst) &&
+            src0->ne[2] == 1 && src0->ne[3] == 1 && (dst->ne[0] % QK8_1) == 0) {
+        GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == dst);
+        const int64_t ne0 = dst->ne[0];
+        const int64_t nrows = dst->ne[1];
+        const int64_t q8_stride_row = GGML_PAD(ne0, MATRIX_ROW_PADDING) / QK8_1;
+        if (nrows * q8_stride_row * (int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch)) {
+            const int block_size = 64;
+            const dim3 bdims(block_size, 1, 1);
+            const dim3 gdims((ne0 + block_size - 1) / block_size, nrows, 1);
+            silu_f32_q8_1_kernel<<<gdims, bdims, 0, ctx.stream()>>>(
+                (const float *) src0->data, (float *) dst->data, (block_q8_1 *) scratch->data,
+                ne0, src0->nb[1] / sizeof(float), dst->nb[1] / sizeof(float), q8_stride_row);
+            CUDA_CHECK(cudaGetLastError());
+            ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
+            return;
+        }
+    }
     ggml_cuda_op_unary<op_silu>(ctx, dst);
 }
 
