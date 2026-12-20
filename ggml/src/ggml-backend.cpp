@@ -2316,6 +2316,26 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return false;
     }
 
+    // On ROCm/HIP, small (<= 256 KiB) contiguous CPU->GPU split inputs (e.g. CPU-computed
+    // embeddings, PLE, views/reshapes) can be staged into pinned memory on split_backend's
+    // compute stream via set_tensor_async instead of falling back to sync ggml_backend_tensor_copy()
+    // on cudaStreamPerThread (which forced blocking hipStreamSynchronize flushes mid-split).
+    {
+        const size_t nbytes_in = ggml_nbytes(input);
+        ggml_backend_buffer_t dst_buf = input_cpy->view_src ? input_cpy->view_src->buffer : input_cpy->buffer;
+        if (split_backend->iface.set_tensor_async != NULL &&
+                ggml_backend_buffer_is_host(input_buf) &&
+                !ggml_backend_buffer_is_host(dst_buf) &&
+                nbytes_in > 0 && nbytes_in <= 262144 &&
+                input->type == input_cpy->type &&
+                ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) &&
+                strncmp(ggml_backend_name(split_backend), "ROCm", 4) == 0) {
+            ggml_backend_synchronize(input_backend);
+            ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, nbytes_in);
+            return false;
+        }
+    }
+
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {

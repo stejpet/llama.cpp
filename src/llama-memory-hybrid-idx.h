@@ -90,9 +90,11 @@ public:
     // sequence's first one, so a ubatch only ever appends to it. A sequence edit drops it from the stale
     // position on, or all of it for an edit at or before the first position, see mem_idx_stale.
     struct kpool_layout;
+    struct kpool_scratch;
 
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
+    kpool_scratch & kpool_scratch_get() const;
 
     // Most pools the layout can hold, the graph reserve is made for it.
     // A stream of N cells gives N / kpool pools while each cell has one sequence. Sequences that share cells
@@ -129,8 +131,9 @@ private:
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
 
-    // unique_ptr because kpool_layout is incomplete here
+    // unique_ptr because kpool_layout/kpool_scratch are incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
+    mutable std::unique_ptr<kpool_scratch> kpool_scr;
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
