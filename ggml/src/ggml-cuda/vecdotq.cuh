@@ -632,6 +632,30 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
 #define VDR_Q6_K_Q8_1_MMQ  8
 
 // contiguous v/x values
+#if defined(GGML_USE_HIP) && defined(__gfx900__)
+// Vega 10 (gfx900) full-rate VOP3P packed 16-bit integer helpers for Q6_K x Q8_1 (bit-exact, 0 overflow for <= 7 products/lane).
+static __device__ __forceinline__ void ggml_gfx900_unpack_i8x4_evenodd(uint32_t y, uint32_t & y_even, uint32_t & y_odd) {
+    uint32_t tmp;
+    asm("v_pk_lshlrev_b16 %0, 8, %1 op_sel_hi:[0,1]" : "=v"(tmp)    : "v"(y));
+    asm("v_pk_ashrrev_i16 %0, 8, %1 op_sel_hi:[0,1]" : "=v"(y_even) : "v"(tmp));
+    asm("v_pk_ashrrev_i16 %0, 8, %1 op_sel_hi:[0,1]" : "=v"(y_odd)  : "v"(y));
+}
+
+static __device__ __forceinline__ void ggml_gfx900_unpack_q6u4_evenodd(uint32_t q6_u, uint32_t & q_even, uint32_t & q_odd) {
+    q_even = q6_u & 0x003F003Fu;
+    asm("v_pk_lshrrev_b16 %0, 8, %1 op_sel_hi:[0,1]" : "=v"(q_odd)  : "v"(q6_u));
+    asm("v_pk_sub_i16 %0, %0, 32 op_sel_hi:[1,0]"    : "+v"(q_even));
+    asm("v_pk_sub_i16 %0, %0, 32 op_sel_hi:[1,0]"    : "+v"(q_odd));
+}
+
+static __device__ __forceinline__ int ggml_gfx900_hadd_i16x2(uint32_t acc) {
+    int sum;
+    asm("v_add_u32_sdwa %0, sext(%1), sext(%1) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_0 src1_sel:WORD_1"
+        : "=v"(sum) : "v"(acc));
+    return sum;
+}
+#endif
+
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
     const int * __restrict__ vl, const int * __restrict__ vh, const int * __restrict__ u, const int8_t * __restrict__ scales,
     const float & d, const float * __restrict__ d8) {
@@ -642,14 +666,31 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
     for (int i = 0; i < QR6_K; ++i) {
         const int sc = scales[4*i];
 
+#if defined(GGML_USE_HIP) && defined(__gfx900__)
+        static_assert(VDR_Q6_K_Q8_1_MMVQ == 2, "VOP3P Q6_K i16 accumulation assumes VDR==2 (max 4 terms/lane <= 16384)");
+        uint32_t acc_p = 0;
+#pragma unroll
+        for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+            const uint32_t q6_u = (uint32_t)(((vl[j] >> (4*i)) & 0x0F0F0F0F) | (((vh[j] >> (4*i)) << 4) & 0x30303030));
+            uint32_t qe, qo, ye, yo;
+            ggml_gfx900_unpack_q6u4_evenodd(q6_u, qe, qo);
+            ggml_gfx900_unpack_i8x4_evenodd((uint32_t) u[VDR_Q6_K_Q8_1_MMVQ*i + j], ye, yo);
+            if (j == 0) {
+                asm("v_pk_mul_lo_u16 %0, %1, %2"     : "=v"(acc_p) : "v"(qe), "v"(ye));
+            } else {
+                asm("v_pk_mad_i16    %0, %1, %2, %0" : "+v"(acc_p) : "v"(qe), "v"(ye));
+            }
+            asm("v_pk_mad_i16    %0, %1, %2, %0" : "+v"(acc_p) : "v"(qo), "v"(yo));
+        }
+        const int sumi = ggml_gfx900_hadd_i16x2(acc_p);
+#else
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
             const int vil = (vl[j] >> (4*i)) & 0x0F0F0F0F;
             const int vih = ((vh[j] >> (4*i)) << 4) & 0x30303030;
 
-#if defined(GGML_USE_HIP) && (defined(__gfx900__) || defined(RDNA1))
-            // Sign-extend 6-bit [0..63] - 32 -> signed int8 [-32..31] in 1 dp4a instead of 2
+#if defined(GGML_USE_HIP) && defined(RDNA1)
             const uint32_t q6_u = (uint32_t)(vil | vih);
             const uint32_t q6_m = (~q6_u) & 0x20202020u;
             const int      q6_s = (int)((q6_u & 0x1F1F1F1Fu) | q6_m | (q6_m << 1) | (q6_m << 2));
@@ -660,6 +701,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
             sumi = ggml_cuda_dp4a(0xE0E0E0E0, u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi);
 #endif
         }
+#endif
 
         sumf += d8[i] * (sumi * sc);
     }

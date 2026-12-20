@@ -408,7 +408,7 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
 #if defined(__gfx900__)
         if constexpr (ne % 4 == 0) {
             const uint32_t * qs32 = (const uint32_t *) qs;
-            const half2 neg_bias = make_half2(-1152.0f, -1152.0f);
+            const half2 neg_bias_d = __hmul2(d, make_half2(-1152.0f, -1152.0f));
 #pragma unroll
             for (int l0 = 0; l0 < ne / 4; ++l0) {
                 const uint32_t u4 = qs32[l0] ^ 0x80808080u;
@@ -417,8 +417,8 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
                 half2 h0, h1;
                 memcpy(&h0, &h0_bits, sizeof(half2));
                 memcpy(&h1, &h1_bits, sizeof(half2));
-                ((half2 *) dst)[2*l0 + 0] = __hmul2(d, __hadd2(h0, neg_bias));
-                ((half2 *) dst)[2*l0 + 1] = __hmul2(d, __hadd2(h1, neg_bias));
+                ((half2 *) dst)[2*l0 + 0] = __hfma2(h0, d, neg_bias_d);
+                ((half2 *) dst)[2*l0 + 1] = __hfma2(h1, d, neg_bias_d);
             }
         } else
 #endif

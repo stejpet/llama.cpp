@@ -1,4 +1,5 @@
 #include "common-arch.cuh"
+#include "common-math.cuh"
 #include "common-context.cuh"
 #include "mm.cuh"
 #include "convert.cuh"
@@ -173,7 +174,11 @@ static __global__ void gemm_f16_tn_64x64x32_splitk(
         for (int i = 0; i < 4; ++i) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
+#if defined(GGML_USE_HIP) && defined(__gfx900__) && defined(FAST_FP16_AVAILABLE)
+                ggml_gfx900_acc_half2_f32<1>(acc[i][j], p[i][j]);
+#else
                 acc[i][j] += __low2float(p[i][j]) + __high2float(p[i][j]);
+#endif
             }
         }
 

@@ -6,6 +6,7 @@
 #endif
 
 #include "../mmq-config.cuh"
+#include "../common-math.cuh"
 #include "../mmq-load-tiles.cuh"
 
 #if defined(__gfx900__) && defined(GGML_MMQ_Q6_K_VEGA_FP16)
@@ -62,13 +63,9 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
             const block_q6_K * bxi = ggml_cuda_mmq_x_row<block_q6_K, false>(x, nullptr, offset_x + kb0, row, stride_row_x);
             d_raw[iter] = *reinterpret_cast<const uint16_t *>(&bxi->d);
         }
-        float d_f[4];
-#pragma unroll
-        for (int iter = 0; iter < 4; ++iter) {
-            union { uint16_t u; half h; } dh;
-            dh.u = d_raw[iter];
-            d_f[iter] = __half2float(dh.h);
-        }
+        // Pack 4 FP16 block scales into 2 half2 registers (-2 VGPRs right at the 64-VGPR 4-wave cliff!)
+        const half2 d_h2_01 = mmq_u32_to_half2((uint32_t) d_raw[0] | ((uint32_t) d_raw[1] << 16));
+        const half2 d_h2_23 = mmq_u32_to_half2((uint32_t) d_raw[2] | ((uint32_t) d_raw[3] << 16));
 
 #pragma unroll 1
         for (int h = 0; h < 2; ++h) {
@@ -131,23 +128,35 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
                     }
                 }
 
-                // 1b. Unpack 64 elements x 64 rows into tile_x_u2 (while Y loads are in flight!)
+                // 1b. Packed VOP3P scale unpack in 2 pairs (keeps peak VGPRs <= 64, 0 spills!)
+                const uint32_t sc_u4 = (
+                    ((uint32_t) (uint8_t) sc_raw[0]) |
+                    ((uint32_t) (uint8_t) sc_raw[1] << 8) |
+                    ((uint32_t) (uint8_t) sc_raw[2] << 16) |
+                    ((uint32_t) (uint8_t) sc_raw[3] << 24)) ^ 0x80808080u;
 #pragma unroll
-                for (int iter = 0; iter < 4; ++iter) {
-                    const int row_store = iter * 16 + row0;
-                    const int ql = ql_arr[iter];
-                    const int qh = qh_arr[iter];
-                    const uint32_t q_u = (sub == 0)
-                        ? (((uint32_t)(ql & 0x0F0F0F0F)) | (((uint32_t)((qh >> sh) << 4)) & 0x30303030u))
-                        : (((uint32_t)((ql >> 4) & 0x0F0F0F0F)) | (((uint32_t)(qh >> sh)) & 0x30303030u));
+                for (int pair = 0; pair < 2; ++pair) {
+                    const half2 sc_p = __hmul2(
+                        pair == 0 ? d_h2_01 : d_h2_23,
+                        __hadd2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, sc_u4, pair == 0 ? 0x05010500u : 0x05030502u)), bias_q8));
+#pragma unroll
+                    for (int lane_p = 0; lane_p < 2; ++lane_p) {
+                        const int iter = pair * 2 + lane_p;
+                        const int row_store = iter * 16 + row0;
+                        const int ql = ql_arr[iter];
+                        const int qh = qh_arr[iter];
+                        const uint32_t q_u = (sub == 0)
+                            ? (((uint32_t)(ql & 0x0F0F0F0F)) | (((uint32_t)((qh >> sh) << 4)) & 0x30303030u))
+                            : (((uint32_t)((ql >> 4) & 0x0F0F0F0F)) | (((uint32_t)(qh >> sh)) & 0x30303030u));
 
-                    const half2 s  = __float2half2_rn(d_f[iter] * (float) sc_raw[iter]);
-                    const half2 bs = __hmul2(bias_q6, s);
+                        const half2 s  = (lane_p == 0) ? __low2half2(sc_p) : __high2half2(sc_p);
+                        const half2 bs = __hmul2(bias_q6, s);
 
-                    const half2 h01 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, q_u, 0x05010500u)), s, bs);
-                    const half2 h23 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, q_u, 0x05030502u)), s, bs);
+                        const half2 h01 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, q_u, 0x05010500u)), s, bs);
+                        const half2 h23 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, q_u, 0x05030502u)), s, bs);
 
-                    tile_x_u2[t * X_STRIDE + row_store] = make_uint2(mmq_half2_to_u32(h01), mmq_half2_to_u32(h23));
+                        tile_x_u2[t * X_STRIDE + row_store] = make_uint2(mmq_half2_to_u32(h01), mmq_half2_to_u32(h23));
+                    }
                 }
 
                 // 2. Unpack & store Y into tile_y
@@ -238,7 +247,7 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
 
 #pragma unroll
             for (int c = 0; c < ncols_per_warp; ++c) {
-                sum[c] += __low2float(acc[c]) + __high2float(acc[c]);
+                ggml_gfx900_acc_half2_f32<1>(sum[c], acc[c]);
             }
         }
     }

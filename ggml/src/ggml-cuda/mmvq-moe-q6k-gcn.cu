@@ -32,6 +32,51 @@ static __device__ __forceinline__ void q6k_dot_x2(
     const block_q8_1 & yb0 = bq8_1[bq8_offset + 0];
     const block_q8_1 & yb1 = bq8_1[bq8_offset + 2];
 
+#if defined(__gfx900__)
+    uint32_t pa0 = 0, pa1 = 0, pb0 = 0, pb1 = 0;
+
+#pragma unroll
+    for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+        const int vl = get_int_b4(bq6_K->ql, iqs + j);
+        const int vh = get_int_b4(bq6_K->qh, qh_base + j) >> vh_shift;
+        {
+            const uint32_t q6_u = (uint32_t)((vl & 0x0F0F0F0F) | ((vh << 4) & 0x30303030));
+            uint32_t qe, qo, yae, yao, ybe, ybo;
+            ggml_gfx900_unpack_q6u4_evenodd(q6_u, qe, qo);
+            ggml_gfx900_unpack_i8x4_evenodd((uint32_t) get_int_b4(ya0.qs, qs_idx + j), yae, yao);
+            ggml_gfx900_unpack_i8x4_evenodd((uint32_t) get_int_b4(yb0.qs, qs_idx + j), ybe, ybo);
+            if (j == 0) {
+                asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pa0) : "v"(qe), "v"(yae));
+                asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pb0) : "v"(qe), "v"(ybe));
+            } else {
+                asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa0) : "v"(qe), "v"(yae));
+                asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pb0) : "v"(qe), "v"(ybe));
+            }
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa0) : "v"(qo), "v"(yao));
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pb0) : "v"(qo), "v"(ybo));
+        }
+        {
+            const uint32_t q6_u = (uint32_t)(((vl >> 4) & 0x0F0F0F0F) | (vh & 0x30303030));
+            uint32_t qe, qo, yae, yao, ybe, ybo;
+            ggml_gfx900_unpack_q6u4_evenodd(q6_u, qe, qo);
+            ggml_gfx900_unpack_i8x4_evenodd((uint32_t) get_int_b4(ya1.qs, qs_idx + j), yae, yao);
+            ggml_gfx900_unpack_i8x4_evenodd((uint32_t) get_int_b4(yb1.qs, qs_idx + j), ybe, ybo);
+            if (j == 0) {
+                asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pa1) : "v"(qe), "v"(yae));
+                asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pb1) : "v"(qe), "v"(ybe));
+            } else {
+                asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa1) : "v"(qe), "v"(yae));
+                asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pb1) : "v"(qe), "v"(ybe));
+            }
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa1) : "v"(qo), "v"(yao));
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pb1) : "v"(qo), "v"(ybo));
+        }
+    }
+    const int sa0 = ggml_gfx900_hadd_i16x2(pa0);
+    const int sa1 = ggml_gfx900_hadd_i16x2(pa1);
+    const int sb0 = ggml_gfx900_hadd_i16x2(pb0);
+    const int sb1 = ggml_gfx900_hadd_i16x2(pb1);
+#else
     int sa0 = 0, sa1 = 0, sb0 = 0, sb1 = 0;
 
 #pragma unroll
@@ -53,6 +98,7 @@ static __device__ __forceinline__ void q6k_dot_x2(
             sb1 = ggml_cuda_dp4a(q6_s, get_int_b4(yb1.qs, qs_idx + j), sb1);
         }
     }
+#endif
 
     const int sc0 = bq6_K->scales[scale_offset];
     const int sc1 = bq6_K->scales[scale_offset + 4];
@@ -365,6 +411,61 @@ static __device__ __forceinline__ void q6k_dot_x3(
     const block_q8_1 & yc0 = bq8_2[bq8_offset + 0];
     const block_q8_1 & yc1 = bq8_2[bq8_offset + 2];
 
+#if defined(__gfx900__)
+    uint32_t pa0 = 0, pa1 = 0, pb0 = 0, pb1 = 0, pc0 = 0, pc1 = 0;
+
+#pragma unroll
+    for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+        const int vl = get_int_b4(bq6_K->ql, iqs + j);
+        const int vh = get_int_b4(bq6_K->qh, qh_base + j) >> vh_shift;
+        {
+            const uint32_t q6_u = (uint32_t)((vl & 0x0F0F0F0F) | ((vh << 4) & 0x30303030));
+            uint32_t qe, qo, yae, yao, ybe, ybo, yce, yco;
+            ggml_gfx900_unpack_q6u4_evenodd(q6_u, qe, qo);
+            ggml_gfx900_unpack_i8x4_evenodd((uint32_t) get_int_b4(ya0.qs, qs_idx + j), yae, yao);
+            ggml_gfx900_unpack_i8x4_evenodd((uint32_t) get_int_b4(yb0.qs, qs_idx + j), ybe, ybo);
+            ggml_gfx900_unpack_i8x4_evenodd((uint32_t) get_int_b4(yc0.qs, qs_idx + j), yce, yco);
+            if (j == 0) {
+                asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pa0) : "v"(qe), "v"(yae));
+                asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pb0) : "v"(qe), "v"(ybe));
+                asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pc0) : "v"(qe), "v"(yce));
+            } else {
+                asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa0) : "v"(qe), "v"(yae));
+                asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pb0) : "v"(qe), "v"(ybe));
+                asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pc0) : "v"(qe), "v"(yce));
+            }
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa0) : "v"(qo), "v"(yao));
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pb0) : "v"(qo), "v"(ybo));
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pc0) : "v"(qo), "v"(yco));
+        }
+        {
+            const uint32_t q6_u = (uint32_t)(((vl >> 4) & 0x0F0F0F0F) | (vh & 0x30303030));
+            uint32_t qe, qo, yae, yao, ybe, ybo, yce, yco;
+            ggml_gfx900_unpack_q6u4_evenodd(q6_u, qe, qo);
+            ggml_gfx900_unpack_i8x4_evenodd((uint32_t) get_int_b4(ya1.qs, qs_idx + j), yae, yao);
+            ggml_gfx900_unpack_i8x4_evenodd((uint32_t) get_int_b4(yb1.qs, qs_idx + j), ybe, ybo);
+            ggml_gfx900_unpack_i8x4_evenodd((uint32_t) get_int_b4(yc1.qs, qs_idx + j), yce, yco);
+            if (j == 0) {
+                asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pa1) : "v"(qe), "v"(yae));
+                asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pb1) : "v"(qe), "v"(ybe));
+                asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pc1) : "v"(qe), "v"(yce));
+            } else {
+                asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa1) : "v"(qe), "v"(yae));
+                asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pb1) : "v"(qe), "v"(ybe));
+                asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pc1) : "v"(qe), "v"(yce));
+            }
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa1) : "v"(qo), "v"(yao));
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pb1) : "v"(qo), "v"(ybo));
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pc1) : "v"(qo), "v"(yco));
+        }
+    }
+    const int sa0   = ggml_gfx900_hadd_i16x2(pa0);
+    const int sa1   = ggml_gfx900_hadd_i16x2(pa1);
+    const int sb0   = ggml_gfx900_hadd_i16x2(pb0);
+    const int sb1   = ggml_gfx900_hadd_i16x2(pb1);
+    const int sc0_i = ggml_gfx900_hadd_i16x2(pc0);
+    const int sc1_i = ggml_gfx900_hadd_i16x2(pc1);
+#else
     int sa0 = 0, sa1 = 0, sb0 = 0, sb1 = 0, sc0_i = 0, sc1_i = 0;
 
 #pragma unroll
@@ -388,6 +489,7 @@ static __device__ __forceinline__ void q6k_dot_x3(
             sc1_i = ggml_cuda_dp4a(q6_s, get_int_b4(yc1.qs, qs_idx + j), sc1_i);
         }
     }
+#endif
 
     const int sc0 = bq6_K->scales[scale_offset];
     const int sc1 = bq6_K->scales[scale_offset + 4];
