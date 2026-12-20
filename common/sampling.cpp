@@ -8,6 +8,11 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <cstdlib>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define COMMON_SAMPLING_HAVE_AVX2_DISPATCH 1
+#endif
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -109,6 +114,184 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+
+static bool common_sampling_host_topk_fast_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("LLAMA_HOST_TOPK_FAST");
+        if (!env || env[0] == '\0') {
+            return true;
+        }
+        return std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
+#ifdef COMMON_SAMPLING_HAVE_AVX2_DISPATCH
+__attribute__((target("avx2")))
+static bool common_sampling_avx2_block_max(
+        const float * logits, int n_vocab, int block_size,
+        std::vector<float> & block_max) {
+    const int n_blocks = (n_vocab + block_size - 1) / block_size;
+    block_max.resize(n_blocks);
+
+    __m256 v_nan_any = _mm256_setzero_ps();
+    const int full_blocks = n_vocab / block_size;
+    for (int b = 0; b < full_blocks; ++b) {
+        const float * p = logits + b * block_size;
+        __m256 m0 = _mm256_loadu_ps(p + 0);
+        __m256 m1 = _mm256_loadu_ps(p + 8);
+        __m256 m2 = _mm256_loadu_ps(p + 16);
+        __m256 m3 = _mm256_loadu_ps(p + 24);
+        v_nan_any = _mm256_or_ps(v_nan_any, _mm256_cmp_ps(m0, m0, _CMP_UNORD_Q));
+        v_nan_any = _mm256_or_ps(v_nan_any, _mm256_cmp_ps(m1, m1, _CMP_UNORD_Q));
+        v_nan_any = _mm256_or_ps(v_nan_any, _mm256_cmp_ps(m2, m2, _CMP_UNORD_Q));
+        v_nan_any = _mm256_or_ps(v_nan_any, _mm256_cmp_ps(m3, m3, _CMP_UNORD_Q));
+        for (int i = 32; i < block_size; i += 32) {
+            __m256 v0 = _mm256_loadu_ps(p + i + 0);
+            __m256 v1 = _mm256_loadu_ps(p + i + 8);
+            __m256 v2 = _mm256_loadu_ps(p + i + 16);
+            __m256 v3 = _mm256_loadu_ps(p + i + 24);
+            m0 = _mm256_max_ps(m0, v0);
+            m1 = _mm256_max_ps(m1, v1);
+            m2 = _mm256_max_ps(m2, v2);
+            m3 = _mm256_max_ps(m3, v3);
+            v_nan_any = _mm256_or_ps(v_nan_any, _mm256_cmp_ps(v0, v0, _CMP_UNORD_Q));
+            v_nan_any = _mm256_or_ps(v_nan_any, _mm256_cmp_ps(v1, v1, _CMP_UNORD_Q));
+            v_nan_any = _mm256_or_ps(v_nan_any, _mm256_cmp_ps(v2, v2, _CMP_UNORD_Q));
+            v_nan_any = _mm256_or_ps(v_nan_any, _mm256_cmp_ps(v3, v3, _CMP_UNORD_Q));
+        }
+        m0 = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+        __m128 hi = _mm256_extractf128_ps(m0, 1);
+        __m128 lo = _mm256_castps256_ps128(m0);
+        __m128 m4 = _mm_max_ps(lo, hi);
+        __m128 m2s = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        __m128 m1s = _mm_max_ss(m2s, _mm_shuffle_ps(m2s, m2s, 1));
+        block_max[b] = _mm_cvtss_f32(m1s);
+    }
+    if (_mm256_movemask_ps(v_nan_any) != 0) {
+        return false;
+    }
+    if (full_blocks < n_blocks) {
+        int start = full_blocks * block_size;
+        float mx = logits[start];
+        if (std::isnan(mx)) {
+            return false;
+        }
+        for (int i = start + 1; i < n_vocab; ++i) {
+            float v = logits[i];
+            if (std::isnan(v)) {
+                return false;
+            }
+            if (v > mx) {
+                mx = v;
+            }
+        }
+        block_max[full_blocks] = mx;
+    }
+    return true;
+}
+
+__attribute__((target("avx2")))
+static bool common_sampling_avx2_collect_ge(
+        const float * logits, int n_vocab, int block_size,
+        const std::vector<float> & block_max, float threshold,
+        std::vector<llama_token_data> & cur, size_t max_collect) {
+    cur.clear();
+    const int n_blocks = (int) block_max.size();
+    const __m256 v_thresh = _mm256_set1_ps(threshold);
+    for (int b = 0; b < n_blocks; ++b) {
+        if (block_max[b] < threshold) {
+            continue;
+        }
+        const int base = b * block_size;
+        const int end  = std::min(base + block_size, n_vocab);
+        int i = base;
+        for (; i + 8 <= end; i += 8) {
+            __m256 v = _mm256_loadu_ps(logits + i);
+            int mask = _mm256_movemask_ps(_mm256_cmp_ps(v, v_thresh, _CMP_GE_OQ));
+            while (mask) {
+                int lane = __builtin_ctz(mask);
+                mask &= mask - 1;
+                cur.push_back(llama_token_data{ (llama_token)(i + lane), logits[i + lane], 0.0f });
+                if (cur.size() > max_collect) {
+                    return false;
+                }
+            }
+        }
+        for (; i < end; ++i) {
+            if (logits[i] >= threshold) {
+                cur.push_back(llama_token_data{ (llama_token) i, logits[i], 0.0f });
+                if (cur.size() > max_collect) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+#endif
+
+static bool common_sampling_prefilter_top_k(
+        const float * logits, int n_vocab, int32_t k,
+        std::vector<float> & block_max,
+        std::vector<float> & block_max_tmp,
+        std::vector<llama_token_data> & cur) {
+#ifdef COMMON_SAMPLING_HAVE_AVX2_DISPATCH
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    if (!has_avx2) {
+        return false;
+    }
+    constexpr int BLOCK_SIZE = 256;
+    const int n_blocks = (n_vocab + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    if (k <= 0 || k > 256 || n_blocks < k) {
+        return false;
+    }
+
+    if (!common_sampling_avx2_block_max(logits, n_vocab, BLOCK_SIZE, block_max)) {
+        return false;
+    }
+
+    float threshold;
+    if (k == 1) {
+        threshold = *std::max_element(block_max.begin(), block_max.end());
+    } else {
+        block_max_tmp.assign(block_max.begin(), block_max.end());
+        std::nth_element(block_max_tmp.begin(), block_max_tmp.begin() + (k - 1), block_max_tmp.end(), std::greater<float>());
+        threshold = block_max_tmp[k - 1];
+    }
+
+    if (!common_sampling_avx2_collect_ge(logits, n_vocab, BLOCK_SIZE, block_max, threshold, cur, 4096)) {
+        return false;
+    }
+    if ((int32_t) cur.size() < k) {
+        return false;
+    }
+
+    const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit;
+    };
+    const size_t n_sort = std::min(cur.size(), (size_t) k + 1);
+    std::partial_sort(cur.begin(), cur.begin() + n_sort, cur.end(), comp);
+
+    // Guarantee 100% bit-exactness with std::partial_sort over full vocab:
+    // fallback if there are any ties within top-k or at the k / (k+1) boundary.
+    for (int32_t i = 0; i + 1 < k; ++i) {
+        if (cur[i].logit == cur[i + 1].logit) {
+            return false;
+        }
+    }
+    if (cur.size() > (size_t) k && cur[k - 1].logit == cur[k].logit) {
+        return false;
+    }
+
+    cur.resize(k);
+    return true;
+#else
+    (void) logits; (void) n_vocab; (void) k; (void) block_max; (void) block_max_tmp; (void) cur;
+    return false;
+#endif
+}
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -125,13 +308,17 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    int32_t fast_topk_k = 0;
+    std::vector<float> block_max_buf;
+    std::vector<float> block_max_tmp;
+
     void reset() {
         prev.clear();
 
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
+    void set_logits(struct llama_context * ctx, int idx, bool allow_fast_topk = false) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -141,6 +328,7 @@ struct common_sampler {
 
         const int n_vocab = llama_vocab_n_tokens(vocab);
 
+        bool sorted = false;
         if (sampled_probs) {
             const uint32_t sampled_probs_count = llama_get_sampled_probs_count_ith(ctx, idx);
             cur.resize(sampled_probs_count);
@@ -156,13 +344,19 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
-            cur.resize(n_vocab);
-            for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
-                cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+            if (allow_fast_topk && fast_topk_k > 0 && fast_topk_k < n_vocab && n_vocab >= 4096 &&
+                common_sampling_host_topk_fast_enabled() &&
+                common_sampling_prefilter_top_k(logits, n_vocab, fast_topk_k, block_max_buf, block_max_tmp, cur)) {
+                sorted = true;
+            } else {
+                cur.resize(n_vocab);
+                for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                    cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+                }
             }
         }
 
-        cur_p = { cur.data(), cur.size(), -1, false };
+        cur_p = { cur.data(), cur.size(), -1, sorted };
     }
 
     common_time_meas tm() {
@@ -439,6 +633,81 @@ struct common_sampler * common_sampler_init(
         params.backend_sampling = false;
     }
 
+    int32_t fast_topk_k = 0;
+    {
+        int32_t n_suppress = 0;
+        (void) llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+        const bool has_bias = !params.logit_bias.empty() || n_suppress > 0;
+        if (!has_bias && params.mirostat == 0) {
+            bool clean_prefix = true;
+            for (const auto & cnstr : params.samplers) {
+                if (cnstr == COMMON_SAMPLER_TYPE_TOP_K) {
+                    if (params.top_k > 0 && params.top_k <= 256) {
+                        fast_topk_k = params.top_k;
+                    }
+                    break;
+                }
+                switch (cnstr) {
+                    case COMMON_SAMPLER_TYPE_PENALTIES:
+                        if (params.penalty_last_n != 0 &&
+                            (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) {
+                            clean_prefix = false;
+                        }
+                        break;
+                    case COMMON_SAMPLER_TYPE_DRY:
+                        if (params.dry_multiplier != 0.0f) {
+                            clean_prefix = false;
+                        }
+                        break;
+                    case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                        if (params.top_n_sigma > 0.0f) {
+                            clean_prefix = false;
+                        }
+                        break;
+                    case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                        if (params.typ_p < 1.0f) {
+                            clean_prefix = false;
+                        }
+                        break;
+                    case COMMON_SAMPLER_TYPE_TOP_P:
+                        if (params.top_p < 1.0f) {
+                            clean_prefix = false;
+                        }
+                        break;
+                    case COMMON_SAMPLER_TYPE_MIN_P:
+                        if (params.min_p > 0.0f) {
+                            clean_prefix = false;
+                        }
+                        break;
+                    case COMMON_SAMPLER_TYPE_XTC:
+                        if (params.xtc_probability > 0.0f && params.xtc_threshold <= 0.5f) {
+                            clean_prefix = false;
+                        }
+                        break;
+                    case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                        if (params.temp != 1.0f || params.dynatemp_range != 0.0f) {
+                            clean_prefix = false;
+                        }
+                        break;
+                    default:
+                        clean_prefix = false;
+                        break;
+                }
+                if (!clean_prefix) {
+                    break;
+                }
+            }
+            if (!clean_prefix) {
+                fast_topk_k = 0;
+            } else if (fast_topk_k == 0 && params.n_probs == 0 && !params.samplers.empty() &&
+                       params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE &&
+                       params.temp == 0.0f && params.dynatemp_range == 0.0f) {
+                // Pure greedy without active top_k or penalties/bias
+                fast_topk_k = 1;
+            }
+        }
+    }
+
     auto * result = new common_sampler {
         /* .params  = */ params,
         /* .grmr    = */ grmr,
@@ -449,6 +718,9 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .fast_topk_k = */ fast_topk_k,
+        /* .block_max_buf = */ {},
+        /* .block_max_tmp = */ {},
     };
 
     return result;
@@ -533,6 +805,9 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .fast_topk_k = */ gsmpl->fast_topk_k,
+        /* .block_max_buf = */ {},
+        /* .block_max_tmp = */ {},
     };
 }
 
@@ -624,7 +899,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    const bool allow_fast_topk = !rbudget && !(grammar_first && grammar_should_apply(gsmpl));
+    gsmpl->set_logits(ctx, idx, allow_fast_topk);
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.

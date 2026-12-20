@@ -1401,8 +1401,13 @@ static __global__ void mul_mat_vec_q8_0_wide_k_wave64(
 
     for (int kbx = kbx_start; kbx < blocks_per_row; kbx += blocks_per_iter) {
         const block_q8_0 * bx = bx_row + kbx;
+#if defined(__gfx900__) || defined(__gfx906__)
+        const int v0 = get_int_b4(bx->qs, kqs + 0);
+        const int v1 = get_int_b4(bx->qs, kqs + 1);
+#else
         const int v0 = get_int_b2(bx->qs, kqs + 0);
         const int v1 = get_int_b2(bx->qs, kqs + 1);
+#endif
         const float d0 = __half2float(bx->d);
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
@@ -1898,8 +1903,13 @@ static __global__ void mul_mat_vec_q8_0_small_k256_coalesced_wave64(
         const uint32_t row  = block_row0 + local_row;
         if (row < nrows_x) {
             const block_q8_0 * bx = reinterpret_cast<const block_q8_0 *>(vx) + (size_t) row * stride_row_x + kbx;
+#if defined(__gfx900__) || defined(__gfx906__)
+            const int v0 = get_int_b4(bx->qs, kqs + 0);
+            const int v1 = get_int_b4(bx->qs, kqs + 1);
+#else
             const int v0 = get_int_b2(bx->qs, kqs + 0);
             const int v1 = get_int_b2(bx->qs, kqs + 1);
+#endif
             const float d0 = __half2float(bx->d);
 
 #pragma unroll

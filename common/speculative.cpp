@@ -12,6 +12,7 @@
 #include "sampling.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -2024,6 +2025,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // Adaptive MTP draft depth controller (active when params.n_max >= 2 and LLAMA_MTP_ADAPTIVE != 0)
+    bool                 adaptive_depth = false;
+    std::vector<int32_t> eff_n_max;
+    std::vector<int32_t> last_n_drafted;
+    std::vector<int32_t> consec_full;
+    std::vector<float>   ema_acc;
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2102,6 +2110,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
+        {
+            const char * env = std::getenv("LLAMA_MTP_ADAPTIVE");
+            const bool env_on = (!env || env[0] == '\0' || std::strcmp(env, "0") != 0);
+            adaptive_depth = env_on && this->params.n_max >= 2;
+            eff_n_max.assign(n_seq, adaptive_depth ? 1 : this->params.n_max);
+            last_n_drafted.assign(n_seq, 0);
+            consec_full.assign(n_seq, 0);
+            ema_acc.assign(n_seq, 0.70f);
+        }
+
         // shared memory and chained heads keep the host rows
         if (!is_mem_shared && !chain_heads) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
@@ -2134,6 +2152,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+
+        if (adaptive_depth && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            eff_n_max[seq_id]      = 1;
+            last_n_drafted[seq_id] = 0;
+            consec_full[seq_id]    = 0;
+            ema_acc[seq_id]        = 0.70f;
+        }
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2394,7 +2419,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                const float p_top = cur_p->data[0].p;
+                const float p_gate = (adaptive_depth && i > 0) ? std::max(params.p_min, 0.55f) : params.p_min;
+                if (p_top < p_gate) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2412,7 +2439,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                const int seq_n_max = adaptive_depth ? eff_n_max[seq_id] : params.n_max;
+                if (seq_n_max <= (int) result.size() || (adaptive_depth && p_top < 0.70f)) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2462,12 +2490,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
+            if (adaptive_depth) {
+                last_n_drafted[seq_id] = (int32_t) dp.result->size();
+            }
         }
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (adaptive_depth && last_n_drafted[seq_id] > 0) {
+            const float rate = std::min(1.0f, (float) n_accepted / (float) last_n_drafted[seq_id]);
+            ema_acc[seq_id] = 0.75f * ema_acc[seq_id] + 0.25f * rate;
+            if ((int32_t) n_accepted >= last_n_drafted[seq_id]) {
+                consec_full[seq_id]++;
+            } else {
+                consec_full[seq_id] = 0;
+            }
+            if (n_accepted == 0 || ema_acc[seq_id] < 0.68f) {
+                eff_n_max[seq_id] = std::max(1, eff_n_max[seq_id] - 1);
+            } else if (ema_acc[seq_id] >= 0.80f && consec_full[seq_id] >= 2 && eff_n_max[seq_id] < params.n_max) {
+                eff_n_max[seq_id]++;
+                consec_full[seq_id] = 0;
+            }
+            last_n_drafted[seq_id] = 0;
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];
