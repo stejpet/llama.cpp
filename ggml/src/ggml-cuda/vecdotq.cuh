@@ -1269,8 +1269,13 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
     int vh[VDR_Q6_K_Q8_1_MMVQ];
 #pragma unroll
     for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+#if defined(__gfx900__) || defined(__gfx906__)
+        vl[j] = get_int_b4(bq6_K->ql, iqs + j);
+        vh[j] = get_int_b4(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4) + j) >> vh_shift;
+#else
         vl[j] = get_int_b2(bq6_K->ql, iqs + j);
         vh[j] = get_int_b2(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4) + j) >> vh_shift;
+#endif
     }
 
     const int8_t * scales = bq6_K->scales + scale_offset;
@@ -1289,6 +1294,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
 
     return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
 }
+
 
 #define VDR_IQ2_XXS_Q8_1_MMVQ 2
 #define VDR_IQ2_XXS_Q8_1_MMQ  2

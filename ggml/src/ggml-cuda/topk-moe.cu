@@ -208,7 +208,7 @@ __global__ void topk_moe_cuda(const float *         logits,
     // Defer softmax to just the n_expert_used winners (32x fewer expf calls for 256 experts).
     const bool deferred_norm_softmax =
         !has_bias && !config.delayed_softmax && !config.use_sigmoid && !config.use_sqrt_softplus &&
-        config.with_norm && config.n_groups == 0 && config.norm_bias == 0.0f && clamp_val <= 1e-6f;
+        config.with_norm && config.n_groups == 0 && config.norm_bias == 0.0f && clamp_val <= ((float) n_expert_used / (float) n_experts);
 
     if (!config.delayed_softmax && !deferred_norm_softmax) {
         if (config.use_sigmoid) {

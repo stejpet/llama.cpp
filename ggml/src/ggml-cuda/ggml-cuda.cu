@@ -2359,8 +2359,68 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
     return cuda_ctx->name.c_str();
 }
 
+#ifdef GGML_USE_HIP
+// Per-context pinned staging ring for small H2D set_tensor_async copies (<= 16 KiB).
+// Uses cuda_ctx->stream() directly (zero extra streams, zero cross-stream events, zero KFD deadlocks)
+// while copying host data synchronously into pinned memory before returning.
+struct ggml_hip_ctx_h2d_stage {
+    char * buf = nullptr;
+    size_t cap = 512 * 1024;
+    size_t off = 0;
+};
+
+static std::mutex g_hip_ctx_stage_mtx;
+static std::unordered_map<const ggml_backend_cuda_context *, ggml_hip_ctx_h2d_stage> g_hip_ctx_stage_map;
+
+static bool ggml_hip_async_h2d_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HIP_ASYNC_H2D");
+        return !(env != nullptr && atoi(env) == 0);
+    }();
+    return enabled;
+}
+
+static void ggml_hip_ctx_h2d_stage_free(const ggml_backend_cuda_context * cuda_ctx) {
+    std::lock_guard<std::mutex> lock(g_hip_ctx_stage_mtx);
+    auto it = g_hip_ctx_stage_map.find(cuda_ctx);
+    if (it != g_hip_ctx_stage_map.end()) {
+        if (it->second.buf != nullptr) {
+            CUDA_CHECK(cudaFreeHost(it->second.buf));
+        }
+        g_hip_ctx_stage_map.erase(it);
+    }
+}
+
+static bool ggml_hip_ctx_h2d_stage_copy(ggml_backend_cuda_context * cuda_ctx, void * dst, const void * src, size_t size) {
+    if (!ggml_hip_async_h2d_enabled() || size == 0 || size > 16384) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_hip_ctx_stage_mtx);
+    auto & st = g_hip_ctx_stage_map[cuda_ctx];
+    if (st.buf == nullptr) {
+        st.buf = (char *) ggml_cuda_host_malloc(st.cap);
+        if (st.buf == nullptr) {
+            return false;
+        }
+    }
+    const size_t aligned = (size + 63u) & ~size_t(63u);
+    if (st.off + aligned > st.cap) {
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        st.off = 0;
+    }
+    char * dst_stage = st.buf + st.off;
+    memcpy(dst_stage, src, size);
+    CUDA_CHECK(cudaMemcpyAsync(dst, dst_stage, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    st.off += aligned;
+    return true;
+}
+#endif // GGML_USE_HIP
+
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+#ifdef GGML_USE_HIP
+    ggml_hip_ctx_h2d_stage_free(cuda_ctx);
+#endif
 
     delete cuda_ctx;
     delete backend;
@@ -2372,6 +2432,12 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+#ifdef GGML_USE_HIP
+    ggml_cuda_set_device(cuda_ctx->device);
+    if (ggml_hip_ctx_h2d_stage_copy(cuda_ctx, (char *) tensor->data + offset, data, size)) {
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
@@ -2527,6 +2593,14 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     // (e.g. MTP with p_min switching between n=1, 2, 3, 4 tokens) keeps separate captured
     // HIP/CUDA graphs per batch size instead of destroying and re-capturing on every switch.
     uint64_t h = (uintptr_t) cgraph->nodes[0];
+    if (cgraph->n_nodes > 0 && cgraph->nodes[0]) {
+        if (cgraph->nodes[0]->src[0]) {
+            // Distinguish ping-pong scheduler split-copy buffers (copy 0 vs copy 1) so
+            // alternating ctx_dft process/draft graphs each cache their own HIP graph.
+            h ^= (uint64_t) (uintptr_t) cgraph->nodes[0]->src[0]->data * 0x517cc1b727220a95ULL;
+        }
+        h ^= (uint64_t) (uintptr_t) cgraph->nodes[0]->data * 0x94d049bb133111ebULL;
+    }
     h ^= (uint64_t) cgraph->n_nodes * 0x9e3779b97f4a7c15ULL;
     const int n = cgraph->n_nodes;
     const int idxs[4] = { 0, n / 4, n / 2, n > 0 ? n - 1 : 0 };
@@ -2579,8 +2653,16 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
             prop.extra_data = sc->data;
         }
 
+        // Normalize transient host struct pointers (src[], view_src, extra) that toggle across
+        // scheduler split copies (e.g. MTP ctx_dft alternating process/draft) while preserving
+        // all GPU-visible properties (data ptrs, shapes, strides, src types/ops, extra_data).
+        memset(prop.node.src, 0, sizeof(prop.node.src));
+        prop.node.view_src = cgraph->nodes[i]->view_src ? (ggml_tensor *) cgraph->nodes[i]->view_src->data : nullptr;
+        prop.node.extra    = nullptr;
+
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (cgraph->nodes[i]->src[j]) {
+                prop.node.src[j] = (ggml_tensor *) (uintptr_t) (((uint32_t) cgraph->nodes[i]->src[j]->type << 16) | (uint32_t) cgraph->nodes[i]->src[j]->op | (1u << 31));
                 prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
                 memcpy(prop.node_src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.node_src_ne[j]));
                 memcpy(prop.node_src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.node_src_nb[j]));

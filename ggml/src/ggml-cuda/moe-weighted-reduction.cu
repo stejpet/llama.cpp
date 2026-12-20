@@ -28,6 +28,60 @@ static __global__ void moe_weighted_reduction(const T *     __restrict__ experts
     dst[token * n_embd + col] = ggml_cuda_cast<T>(sum);
 }
 
+// Coalesced float4 vectorized MoE weighted reduction (4x fewer mem ops + SGPR-cached weights).
+template <int N_EXP_STATIC>
+static __global__ void moe_weighted_reduction_f32_vec4(
+        const float4 * __restrict__ experts,
+        const float *  __restrict__ expert_scale,
+        const float *  __restrict__ weights,
+        float4 *       __restrict__ dst,
+        const int64_t               n_embd4,
+        const int                   n_expert_used) {
+    const int64_t token = blockIdx.x;
+    const int64_t col4  = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    if (col4 >= n_embd4) {
+        return;
+    }
+
+    const int n_exp = (N_EXP_STATIC > 0) ? N_EXP_STATIC : n_expert_used;
+    const uint64_t first_row = (uint64_t) token * n_exp;
+    const float4 * exp_base  = experts + first_row * (uint64_t) n_embd4 + col4;
+
+    if constexpr (N_EXP_STATIC > 0) {
+        float w[N_EXP_STATIC];
+#pragma unroll
+        for (int e = 0; e < N_EXP_STATIC; ++e) {
+            const float sc = expert_scale != nullptr ? expert_scale[first_row + e] : 1.0f;
+            w[e] = sc * weights[first_row + e];
+        }
+        float4 v0 = exp_base[0];
+        float4 acc = make_float4(v0.x * w[0], v0.y * w[0], v0.z * w[0], v0.w * w[0]);
+#pragma unroll
+        for (int e = 1; e < N_EXP_STATIC; ++e) {
+            const float4 v = exp_base[(uint64_t) e * (uint64_t) n_embd4];
+            const float we = w[e];
+            acc.x = fmaf(v.x, we, acc.x);
+            acc.y = fmaf(v.y, we, acc.y);
+            acc.z = fmaf(v.z, we, acc.z);
+            acc.w = fmaf(v.w, we, acc.w);
+        }
+        dst[token * n_embd4 + col4] = acc;
+    } else {
+        const float w0 = (expert_scale != nullptr ? expert_scale[first_row] : 1.0f) * weights[first_row];
+        const float4 v0 = exp_base[0];
+        float4 acc = make_float4(v0.x * w0, v0.y * w0, v0.z * w0, v0.w * w0);
+        for (int e = 1; e < n_exp; ++e) {
+            const float we = (expert_scale != nullptr ? expert_scale[first_row + e] : 1.0f) * weights[first_row + e];
+            const float4 v = exp_base[(uint64_t) e * (uint64_t) n_embd4];
+            acc.x = fmaf(v.x, we, acc.x);
+            acc.y = fmaf(v.y, we, acc.y);
+            acc.z = fmaf(v.z, we, acc.z);
+            acc.w = fmaf(v.w, we, acc.w);
+        }
+        dst[token * n_embd4 + col4] = acc;
+    }
+}
+
 template <typename T>
 static void launch_moe_weighted_reduction(const T *     experts,
                                           const float * expert_scale,
@@ -38,6 +92,20 @@ static void launch_moe_weighted_reduction(const T *     experts,
                                           int           n_expert_used,
                                           cudaStream_t  stream) {
     constexpr int threads = 256;
+    if constexpr (std::is_same<T, float>::value) {
+        if ((n_embd & 3) == 0 && ((uintptr_t) experts & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
+            const int64_t n_embd4 = n_embd >> 2;
+            const dim3 blocks(n_tokens, (n_embd4 + threads - 1) / threads, 1);
+            if (n_expert_used == 8) {
+                moe_weighted_reduction_f32_vec4<8><<<blocks, threads, 0, stream>>>(
+                    (const float4 *) experts, expert_scale, weights, (float4 *) dst, n_embd4, 8);
+            } else {
+                moe_weighted_reduction_f32_vec4<0><<<blocks, threads, 0, stream>>>(
+                    (const float4 *) experts, expert_scale, weights, (float4 *) dst, n_embd4, n_expert_used);
+            }
+            return;
+        }
+    }
     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
     moe_weighted_reduction<T>
         <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);

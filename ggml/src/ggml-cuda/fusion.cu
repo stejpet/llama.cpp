@@ -141,9 +141,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
         return false;
     }
 
-    // support Q8_0 fusion up to ncols_dst = 4 (e.g. MTP speculative verify), ncols_dst = 1 for other types
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1 &&
-        !(src0->type == GGML_TYPE_Q8_0 && dst->ne[1] <= 4)) {
+    //we only support fusion for ncols_dst = 1
+    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
         return false;
     }
 
@@ -173,8 +172,9 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (cc < GGML_CUDA_CC_VOLTA) {
         return false;
     }
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+    // support Q8_0 fusion up to ncols_dst = 4 (e.g. MTP speculative verify), ncols_dst = 1 for other types
+    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1 &&
+        !(src0->type == GGML_TYPE_Q8_0 && dst->ne[1] <= 4)) {
         return false;
     }
 

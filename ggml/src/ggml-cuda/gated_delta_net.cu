@@ -103,6 +103,162 @@ gated_delta_net_cuda(const T *     q,
     curr_state += state_in_offset + col * S_v;
     attn_data += (sequence * n_tokens * H + h_idx) * S_v;
 
+#if defined(GGML_USE_HIP)
+    if constexpr (S_v == 128 && !KDA && std::is_same_v<T, float> && lanes_per_col == 16 && rows_per_lane == 8) {
+        // Coalesced float4 fast path for wave64 (each lane owns 2 float4s = 8 rows: [lane_in_col*4..+3] and [64+lane_in_col*4..+3]).
+        // Preserves exact S[i][col] layout in VRAM while cutting state/q/k loads 4x, eliminating redundant
+        // gdn_rms_norm_scale global loads, hoisting dt[h]/a[h], and using hardware v_exp_f32/v_log_f32.
+        constexpr float LOG2E = 1.4426950408889634f;
+        constexpr float LN2   = 0.6931471805599453f;
+        const int off0 = lane_in_col;      // float4 index 0..15  -> elems 0..63
+        const int off1 = lane_in_col + 16; // float4 index 16..31 -> elems 64..127
+
+        ggml_cuda_pdl_sync();
+        const float4 * cs4 = reinterpret_cast<const float4 *>(curr_state);
+        float4 s0 = cs4[off0];
+        float4 s1 = cs4[off1];
+
+        if constexpr (replay) {
+            const int     n_r = rep.n_rep[sequence];
+            const float * pk  = rep.pk  + sequence * rep.sk3 + iq1   * rep.sk1;
+            const float * pv  = rep.pv  + sequence * rep.sv3 + h_idx * rep.sv1;
+            const float * pgb = rep.pgb + sequence * rep.sg3 + h_idx * rep.sg1;
+
+            for (int t = 0; t < n_r; t++) {
+                const float4 * k4 = reinterpret_cast<const float4 *>(pk + t * rep.sk2);
+                const float4 k0 = k4[off0];
+                const float4 k1 = k4[off1];
+                const float v_col    = pv[t * rep.sv2 + col];
+                const float g_val    = exp2f(pgb[t * rep.sg2] * LOG2E);
+                const float beta_val = pgb[(rep.n_pend + t) * rep.sg2];
+
+                float kv_shard = s0.x * k0.x + s0.y * k0.y + s0.z * k0.z + s0.w * k0.w
+                               + s1.x * k1.x + s1.y * k1.y + s1.z * k1.z + s1.w * k1.w;
+                const float kv_col    = warp_reduce_sum<16>(kv_shard);
+                const float delta_col = (v_col - g_val * kv_col) * beta_val;
+
+                s0.x = fmaf(g_val, s0.x, k0.x * delta_col);
+                s0.y = fmaf(g_val, s0.y, k0.y * delta_col);
+                s0.z = fmaf(g_val, s0.z, k0.z * delta_col);
+                s0.w = fmaf(g_val, s0.w, k0.w * delta_col);
+                s1.x = fmaf(g_val, s1.x, k1.x * delta_col);
+                s1.y = fmaf(g_val, s1.y, k1.y * delta_col);
+                s1.z = fmaf(g_val, s1.z, k1.z * delta_col);
+                s1.w = fmaf(g_val, s1.w, k1.w * delta_col);
+            }
+
+            if (rep.keep) {
+                float4 * st4 = reinterpret_cast<float4 *>(state + col * 128);
+                st4[off0] = s0;
+                st4[off1] = s1;
+            }
+        }
+
+        const float dt_h = prologue ? rep.dt[h_idx] : 0.0f;
+        const float a_h  = prologue ? rep.a[h_idx]  : 0.0f;
+
+        for (int t = 0; t < n_tokens; t++) {
+            const float4 * q4 = reinterpret_cast<const float4 *>(q + iq3 * sq3 + t * sq2 + iq1 * sq1);
+            const float4 * k4 = reinterpret_cast<const float4 *>(k + iq3 * sq3 + t * sq2 + iq1 * sq1);
+            const float * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+
+            const int64_t gb_offset = sequence * sb3 + t * sb2 + h_idx * sb1;
+            float beta_val = beta[gb_offset];
+            float g_log    = g[gb_offset];
+
+            float4 k0 = k4[off0];
+            float4 k1 = k4[off1];
+            float4 q0 = q4[off0];
+            float4 q1 = q4[off1];
+
+            if constexpr (prologue) {
+                float sum_k2 = k0.x*k0.x + k0.y*k0.y + k0.z*k0.z + k0.w*k0.w
+                             + k1.x*k1.x + k1.y*k1.y + k1.z*k1.z + k1.w*k1.w;
+                float sum_q2 = q0.x*q0.x + q0.y*q0.y + q0.z*q0.z + q0.w*q0.w
+                             + q1.x*q1.x + q1.y*q1.y + q1.z*q1.z + q1.w*q1.w;
+                sum_k2 = warp_reduce_sum<16>(sum_k2);
+                sum_q2 = warp_reduce_sum<16>(sum_q2);
+                const float sk = rsqrtf(sum_k2 * (1.0f / 128.0f) + rep.eps) * rep.qk_scale;
+                const float sq = rsqrtf(sum_q2 * (1.0f / 128.0f) + rep.eps) * rep.qk_scale;
+
+                k0.x *= sk; k0.y *= sk; k0.z *= sk; k0.w *= sk;
+                k1.x *= sk; k1.y *= sk; k1.z *= sk; k1.w *= sk;
+                q0.x *= sq; q0.y *= sq; q0.z *= sq; q0.w *= sq;
+                q1.x *= sq; q1.y *= sq; q1.z *= sq; q1.w *= sq;
+
+                beta_val = 1.0f / (1.0f + exp2f(-beta_val * LOG2E));
+
+                const float alpha = g_log + dt_h;
+                const float sp = (alpha > 20.0f) ? alpha
+                               : (alpha < -10.0f ? exp2f(alpha * LOG2E) : log2f(1.0f + exp2f(alpha * LOG2E)) * LN2);
+                g_log = sp * a_h;
+            }
+
+            if constexpr (replay) {
+                if (rep.st[0] != nullptr) {
+                    const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
+                    if (first && h_idx < neqk1_magic.z) {
+                        float4 * dk4 = reinterpret_cast<float4 *>(rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * 128);
+                        dk4[off0] = k0;
+                        dk4[off1] = k1;
+                    }
+                    if (lane_in_col == 0) {
+                        rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * 128 + col] = v_t[col];
+                    }
+                    if (first && lane_in_col == 0) {
+                        rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = g_log;
+                        rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
+                    }
+                }
+            }
+
+            const float g_val = exp2f(g_log * LOG2E);
+
+            float kv_shard = s0.x * k0.x + s0.y * k0.y + s0.z * k0.z + s0.w * k0.w
+                           + s1.x * k1.x + s1.y * k1.y + s1.z * k1.z + s1.w * k1.w;
+            const float kv_col    = warp_reduce_sum<16>(kv_shard);
+            const float delta_col = (v_t[col] - g_val * kv_col) * beta_val;
+
+            s0.x = fmaf(g_val, s0.x, k0.x * delta_col);
+            s0.y = fmaf(g_val, s0.y, k0.y * delta_col);
+            s0.z = fmaf(g_val, s0.z, k0.z * delta_col);
+            s0.w = fmaf(g_val, s0.w, k0.w * delta_col);
+            s1.x = fmaf(g_val, s1.x, k1.x * delta_col);
+            s1.y = fmaf(g_val, s1.y, k1.y * delta_col);
+            s1.z = fmaf(g_val, s1.z, k1.z * delta_col);
+            s1.w = fmaf(g_val, s1.w, k1.w * delta_col);
+
+            float attn_partial = s0.x * q0.x + s0.y * q0.y + s0.z * q0.z + s0.w * q0.w
+                               + s1.x * q1.x + s1.y * q1.y + s1.z * q1.z + s1.w * q1.w;
+            const float attn_col = warp_reduce_sum<16, true>(attn_partial);
+
+            if (lane_in_col == 0) {
+                attn_data[col] = attn_col * scale;
+            }
+            attn_data += 128 * H;
+
+            if constexpr (keep_rs_t) {
+                const int target_slot = (int) n_tokens - 1 - t;
+                if (target_slot >= 0 && target_slot < K) {
+                    float4 * cs_out = reinterpret_cast<float4 *>(state + target_slot * state_slot_stride + col * 128);
+                    cs_out[off0] = s0;
+                    cs_out[off1] = s1;
+                }
+            }
+        }
+
+        if constexpr (!keep_rs_t) {
+            if (replay && rep.keep) {
+                return;
+            }
+            float4 * st4 = reinterpret_cast<float4 *>(state + col * 128);
+            st4[off0] = s0;
+            st4[off1] = s1;
+        }
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
+
     float         s_shard[rows_per_lane];
     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
 

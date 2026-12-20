@@ -2276,6 +2276,24 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+        // On ROCm/HIP, small (<= 16 KiB) host->device split inputs can be staged into pinned memory
+        // and issued directly on split_backend's compute stream via set_tensor_async, avoiding
+        // per-tensor hipStreamSynchronize round-trips with zero extra streams.
+        const size_t nbytes_in = ggml_nbytes(input);
+        ggml_backend_buffer_t dst_buf = input_cpy->view_src ? input_cpy->view_src->buffer : input_cpy->buffer;
+        if (split_backend->iface.set_tensor_async != NULL &&
+                ggml_backend_buffer_is_host(input_buf) &&
+                !ggml_backend_buffer_is_host(dst_buf) &&
+                nbytes_in > 0 && nbytes_in <= 16384 &&
+                input->type == input_cpy->type &&
+                ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) &&
+                strncmp(ggml_backend_name(split_backend), "ROCm", 4) == 0) {
+            if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+            }
+            ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, nbytes_in);
+            return false;
+        }
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);

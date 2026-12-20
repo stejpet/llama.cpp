@@ -30,15 +30,16 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
     constexpr int nwarps = 4;
     constexpr int ncols_per_warp = J / nwarps;
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int); // 36 ints
-    constexpr int K2_Y = (J <= 16) ? 64 : 32; // half2s of y per sub-pass (fits existing shmem for all J<=64)
-    constexpr int n_y_passes = 64 / K2_Y;
+    // Half-K (64 elems = 16 uint2s) sub-tile layout with stride=65 uint2s (520 B = 130 banks):
+    // - 0 LDS bank conflicts on BOTH ds_write_b64 (t=0..15) and ds_read_b64 (i_lane=0..63)!
+    // - tile_x_u2: 16 * 65 * 8 = 8,320 B (exact 16B multiple for tile_y alignment!)
+    // - tile_y:    J * 32 * 4 = 2,048 B (J=16) .. 4,096 B (J=32) -> total <= 12.5 KiB (5-6 WGs/CU!)
+    constexpr int X_STRIDE = 65;
+    constexpr int K2_Y = 32; // 32 half2s = 64 elements per sub-tile
+    constexpr int K4_Y = 8;  // 8 uint4s = 64 elements per sub-tile
 
-    // Shared memory layout (16-byte aligned, strictly <= existing Q6_K dp4a shmem for all J=8..64):
-    // [0 .. PAD(J,4)-1]: ids_dst_shared
-    // tile_x_u2: 32 pairs (each uint2 = 2 half2 = 4 elems) x 64 rows = 16,384 B (ds_write_b64 / ds_read_b64, 0 bank conflicts!)
-    // tile_y_u4: J cols x (K2_Y/4) uint4 (each uint4 = 4 half2 = 8 elems) = J * K2_Y * 4 B (ds_read_b128 broadcast!)
     uint2 * tile_x_u2 = reinterpret_cast<uint2 *>(data_mul_mat_q + GGML_PAD(J, 4));
-    half2 * tile_y    = reinterpret_cast<half2 *>(tile_x_u2 + 32 * 64);
+    half2 * tile_y    = reinterpret_cast<half2 *>(tile_x_u2 + 16 * X_STRIDE);
 
     const int tid    = threadIdx.y * 64 + threadIdx.x; // 0..255
     const int i_lane = threadIdx.x;                    // 0..63
@@ -50,97 +51,78 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
     const half2 bias_q8 = __float2half2_rn(-1152.0f);
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; ++kb0) {
-        // Pre-fetch row pointers & block headers for the 4 rows owned by this thread (16..63 stride 16)
-        const block_q6_K * bxi_arr[4];
-        float d_arr[4];
-#pragma unroll
-        for (int iter = 0; iter < 4; ++iter) {
-            int row = iter * 16 + row0;
-            if constexpr (fallback) {
-                row = min(row, tile_x_i_max);
-            }
-            bxi_arr[iter] = ggml_cuda_mmq_x_row<block_q6_K, false>(x, nullptr, offset_x + kb0, row, stride_row_x);
-            d_arr[iter]   = __half2float(bxi_arr[iter]->d);
-        }
-
 #pragma unroll 1
         for (int h = 0; h < 2; ++h) {
-            // 1. Issue all 4 rows' ql/qh/scales loads together to overlap HBM latency!
-            int ql_arr[4], qh_arr[4];
-            int8_t sc0_arr[4], sc1_arr[4];
-#pragma unroll
-            for (int iter = 0; iter < 4; ++iter) {
-                const block_q6_K * bxi = bxi_arr[iter];
-                ql_arr[iter]  = get_int_b2(bxi->ql, h * 16 + t);
-                qh_arr[iter]  = get_int_b2(bxi->qh, h * 8 + (t & 7));
-                sc0_arr[iter] = bxi->scales[h * 8 + (t >> 2)];
-                sc1_arr[iter] = bxi->scales[h * 8 + 4 + (t >> 2)];
-            }
-
-            // Unpack & store into tile_x_u2[pair * 64 + row_store] (ds_write_b64)
-#pragma unroll
-            for (int iter = 0; iter < 4; ++iter) {
-                const int row_store = iter * 16 + row0;
-                const int ql = ql_arr[iter];
-                const int qh = qh_arr[iter];
-
-                const uint32_t q0_u = ((uint32_t)(ql & 0x0F0F0F0F)) | (((uint32_t)((qh >> sh) << 4)) & 0x30303030u);
-                const uint32_t q1_u = ((uint32_t)((ql >> 4) & 0x0F0F0F0F)) | (((uint32_t)(qh >> sh)) & 0x30303030u);
-
-                const half2 s0 = __float2half2_rn(d_arr[iter] * (float) sc0_arr[iter]);
-                const half2 s1 = __float2half2_rn(d_arr[iter] * (float) sc1_arr[iter]);
-
-                const half2 h01 = __hmul2(__hadd2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, q0_u, 0x05010500u)), bias_q6), s0);
-                const half2 h23 = __hmul2(__hadd2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, q0_u, 0x05030502u)), bias_q6), s0);
-                const half2 h45 = __hmul2(__hadd2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, q1_u, 0x05010500u)), bias_q6), s1);
-                const half2 h67 = __hmul2(__hadd2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, q1_u, 0x05030502u)), bias_q6), s1);
-
-                tile_x_u2[t * 64 + row_store]        = make_uint2(mmq_half2_to_u32(h01), mmq_half2_to_u32(h23));
-                tile_x_u2[(t + 16) * 64 + row_store] = make_uint2(mmq_half2_to_u32(h45), mmq_half2_to_u32(h67));
-            }
-
             const int * by0 = y + ncols_y * (kb0 * 2 + h) * sz;
 
+            half2 acc[ncols_per_warp];
+#pragma unroll
+            for (int c = 0; c < ncols_per_warp; ++c) {
+                acc[c] = __float2half2_rn(0.0f);
+            }
+
+            // Process 128 elements in two 64-element sub-tiles (sub=0: low nibbles, sub=1: high nibbles)
+            // Keeps LDS <= 12.5 KiB and VGPR <= 64 (4 WGs/CU = 16 waves/CU, 0 spills).
 #pragma unroll 1
-            for (int yp = 0; yp < n_y_passes; ++yp) {
-                const int kw_base = yp * (K2_Y / 2);
-                const int total_words = J * (K2_Y / 2);
+            for (int sub = 0; sub < 2; ++sub) {
+                // 1. Load & unpack 64 elements x 64 rows into tile_x_u2 (get_int_b4 + single __hfma2)
+                int ql_arr[4], qh_arr[4];
+                float sc_arr[4];
+#pragma unroll
+                for (int iter = 0; iter < 4; ++iter) {
+                    int row = iter * 16 + row0;
+                    if constexpr (fallback) {
+                        row = min(row, tile_x_i_max);
+                    }
+                    const block_q6_K * bxi = ggml_cuda_mmq_x_row<block_q6_K, false>(x, nullptr, offset_x + kb0, row, stride_row_x);
+                    ql_arr[iter] = get_int_b4(bxi->ql, h * 16 + t);
+                    qh_arr[iter] = get_int_b4(bxi->qh, h * 8 + (t & 7));
+                    sc_arr[iter] = __half2float(bxi->d) * (float) bxi->scales[h * 8 + sub * 4 + (t >> 2)];
+                }
+
+#pragma unroll
+                for (int iter = 0; iter < 4; ++iter) {
+                    const int row_store = iter * 16 + row0;
+                    const int ql = ql_arr[iter];
+                    const int qh = qh_arr[iter];
+                    const uint32_t q_u = (sub == 0)
+                        ? (((uint32_t)(ql & 0x0F0F0F0F)) | (((uint32_t)((qh >> sh) << 4)) & 0x30303030u))
+                        : (((uint32_t)((ql >> 4) & 0x0F0F0F0F)) | (((uint32_t)(qh >> sh)) & 0x30303030u));
+
+                    const half2 s  = __float2half2_rn(sc_arr[iter]);
+                    const half2 bs = __hmul2(bias_q6, s);
+
+                    const half2 h01 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, q_u, 0x05010500u)), s, bs);
+                    const half2 h23 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, q_u, 0x05030502u)), s, bs);
+
+                    tile_x_u2[t * X_STRIDE + row_store] = make_uint2(mmq_half2_to_u32(h01), mmq_half2_to_u32(h23));
+                }
+
+                // 2. Load & unpack J x 64 elements of Y into tile_y (single __hfma2)
+                const int kw_base = sub * 16;
+                const int total_words = J * 16;
+#pragma unroll
                 for (int idx = tid; idx < total_words; idx += 256) {
-                    const int j  = idx / (K2_Y / 2);
-                    const int lk = idx % (K2_Y / 2);
+                    const int j  = idx >> 4;
+                    const int lk = idx & 15;
                     const int kw = kw_base + lk;
                     const int * byj = by0 + j * sz;
                     const half2 d8 = __float2half2_rn(__int_as_float(byj[kw >> 3]));
+                    const half2 by = __hmul2(bias_q8, d8);
                     const uint32_t u = ((uint32_t) byj[4 + kw]) ^ 0x80808080u;
-                    const half2 hy01 = __hmul2(__hadd2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, u, 0x05010500u)), bias_q8), d8);
-                    const half2 hy23 = __hmul2(__hadd2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, u, 0x05030502u)), bias_q8), d8);
+                    const half2 hy01 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, u, 0x05010500u)), d8, by);
+                    const half2 hy23 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, u, 0x05030502u)), d8, by);
                     reinterpret_cast<uint2 *>(tile_y + j * K2_Y)[lk] = make_uint2(mmq_half2_to_u32(hy01), mmq_half2_to_u32(hy23));
                 }
 
                 __syncthreads();
 
-                // 2. Batched ds_read_b64 (X) + ds_read_b128 (Y) + back-to-back v_pk_fma_f16!
-                half2 acc[ncols_per_warp];
-#pragma unroll
-                for (int c = 0; c < ncols_per_warp; ++c) {
-                    acc[c] = __float2half2_rn(0.0f);
-                }
-
-                const int p_base = yp * (K2_Y / 2);
+                // 3. Conflict-free ds_read_b64 (X) + broadcast ds_read_b128 (Y, 2 cols at a time) + v_pk_fma_f16!
                 const uint4 * tile_y_u4 = reinterpret_cast<const uint4 *>(tile_y);
-                constexpr int K4_Y = K2_Y / 4; // 16 for J<=16, 8 for J>16
-
-#pragma unroll 1
+#pragma unroll 2
                 for (int k4 = 0; k4 < K4_Y; ++k4) {
-                    const uint2 x01 = tile_x_u2[(p_base + 2 * k4 + 0) * 64 + i_lane];
-                    const uint2 x23 = tile_x_u2[(p_base + 2 * k4 + 1) * 64 + i_lane];
-
-                    uint4 yv[ncols_per_warp];
-#pragma unroll
-                    for (int c = 0; c < ncols_per_warp; ++c) {
-                        const int j = c * nwarps + threadIdx.y;
-                        yv[c] = tile_y_u4[j * K4_Y + k4];
-                    }
+                    const uint2 x01 = tile_x_u2[(2 * k4 + 0) * X_STRIDE + i_lane];
+                    const uint2 x23 = tile_x_u2[(2 * k4 + 1) * X_STRIDE + i_lane];
 
                     const half2 x0 = mmq_u32_to_half2(x01.x);
                     const half2 x1 = mmq_u32_to_half2(x01.y);
@@ -148,19 +130,40 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
                     const half2 x3 = mmq_u32_to_half2(x23.y);
 
 #pragma unroll
-                    for (int c = 0; c < ncols_per_warp; ++c) {
-                        acc[c] = __hfma2(x0, mmq_u32_to_half2(yv[c].x), acc[c]);
-                        acc[c] = __hfma2(x1, mmq_u32_to_half2(yv[c].y), acc[c]);
-                        acc[c] = __hfma2(x2, mmq_u32_to_half2(yv[c].z), acc[c]);
-                        acc[c] = __hfma2(x3, mmq_u32_to_half2(yv[c].w), acc[c]);
+                    for (int c = 0; c < ncols_per_warp; c += 2) {
+                        const uint4 yv0 = tile_y_u4[(c * nwarps + threadIdx.y) * K4_Y + k4];
+                        if constexpr (ncols_per_warp >= 2) {
+                            if (c + 1 < ncols_per_warp) {
+                                const uint4 yv1 = tile_y_u4[((c + 1) * nwarps + threadIdx.y) * K4_Y + k4];
+                                acc[c]     = __hfma2(x0, mmq_u32_to_half2(yv0.x), acc[c]);
+                                acc[c + 1] = __hfma2(x0, mmq_u32_to_half2(yv1.x), acc[c + 1]);
+                                acc[c]     = __hfma2(x1, mmq_u32_to_half2(yv0.y), acc[c]);
+                                acc[c + 1] = __hfma2(x1, mmq_u32_to_half2(yv1.y), acc[c + 1]);
+                                acc[c]     = __hfma2(x2, mmq_u32_to_half2(yv0.z), acc[c]);
+                                acc[c + 1] = __hfma2(x2, mmq_u32_to_half2(yv1.z), acc[c + 1]);
+                                acc[c]     = __hfma2(x3, mmq_u32_to_half2(yv0.w), acc[c]);
+                                acc[c + 1] = __hfma2(x3, mmq_u32_to_half2(yv1.w), acc[c + 1]);
+                            } else {
+                                acc[c] = __hfma2(x0, mmq_u32_to_half2(yv0.x), acc[c]);
+                                acc[c] = __hfma2(x1, mmq_u32_to_half2(yv0.y), acc[c]);
+                                acc[c] = __hfma2(x2, mmq_u32_to_half2(yv0.z), acc[c]);
+                                acc[c] = __hfma2(x3, mmq_u32_to_half2(yv0.w), acc[c]);
+                            }
+                        } else {
+                            acc[c] = __hfma2(x0, mmq_u32_to_half2(yv0.x), acc[c]);
+                            acc[c] = __hfma2(x1, mmq_u32_to_half2(yv0.y), acc[c]);
+                            acc[c] = __hfma2(x2, mmq_u32_to_half2(yv0.z), acc[c]);
+                            acc[c] = __hfma2(x3, mmq_u32_to_half2(yv0.w), acc[c]);
+                        }
                     }
-                }
-#pragma unroll
-                for (int c = 0; c < ncols_per_warp; ++c) {
-                    sum[c] += __low2float(acc[c]) + __high2float(acc[c]);
                 }
 
                 __syncthreads();
+            }
+
+#pragma unroll
+            for (int c = 0; c < ncols_per_warp; ++c) {
+                sum[c] += __low2float(acc[c]) + __high2float(acc[c]);
             }
         }
     }
