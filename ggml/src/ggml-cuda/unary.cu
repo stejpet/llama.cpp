@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "unary.cuh"
+#include "fusion.cuh"
 #include "common-reduce.cuh"
 #include "quantize-types.cuh"
 #include "convert.cuh"
@@ -791,6 +792,43 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 /* fused unary + mul */
 
 template <float (*op)(float)>
+static __global__ void unary_gated_f32_q8_1_kernel(
+        const float * __restrict__ x,
+        const float * __restrict__ g,
+        float * __restrict__ dst,
+        block_q8_1 * __restrict__ q8_dst,
+        const int64_t k,
+        const int64_t n,
+        const int64_t o0,
+        const int64_t o1) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const bool valid = i < k;
+    float val = 0.0f;
+    if (valid) {
+        const int64_t row = i / n;
+        const int64_t col = i - row * n;
+        val = op(x[row * o0 + col]) * g[row * o1 + col];
+        dst[i] = val;
+    }
+
+    float amax = warp_reduce_max<32>(fabsf(val));
+    const float d = amax / 127.0f;
+    const float inv_d = d != 0.0f ? 127.0f / amax : 0.0f;
+    const int8_t q = valid ? (int8_t) llrintf(val * inv_d) : 0;
+    const float sum = warp_reduce_sum<32>(d * (float) q);
+
+    if (valid) {
+        const int64_t ib = i >> 5;
+        const int sub = (int) (i & 31);
+        block_q8_1 * b = q8_dst + ib;
+        b->qs[sub] = q;
+        if (sub == 0) {
+            b->ds = make_half2(d, sum);
+        }
+    }
+}
+
+template <float (*op)(float)>
 static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
     // unary_node: UNARY op applied to unary_node->src[0]
     // mul_node:   MUL(a, b) where one of a/b is unary_node
@@ -825,6 +863,22 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
                              (nv_bfloat16 *) mul_node->data, k, nc,
                              unary_stride / sizeof(nv_bfloat16), other_stride / sizeof(nv_bfloat16), stream);
     } else {
+        ggml_tensor * scratch = ggml_cuda_convert_scratch(mul_node);
+        const int64_t nrows_mul = ggml_nrows(mul_node);
+        if (scratch != nullptr && ctx.curr_stream_no == 0 && ggml_is_contiguous(mul_node) &&
+                (nc % QK8_1) == 0 && (k % MATRIX_ROW_PADDING) == 0 &&
+                (k / QK8_1) * (int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch)) {
+            const int block_size = 64;
+            const dim3 bdims(block_size, 1, 1);
+            const dim3 gdims((k + block_size - 1) / block_size, 1, 1);
+            unary_gated_f32_q8_1_kernel<op><<<gdims, bdims, 0, stream>>>(
+                (const float *) unary_src->data, (const float *) other_src->data,
+                (float *) mul_node->data, (block_q8_1 *) scratch->data,
+                k, nc, unary_stride / sizeof(float), other_stride / sizeof(float));
+            CUDA_CHECK(cudaGetLastError());
+            ctx.convert_scratch_set(scratch, nrows_mul, GGML_TYPE_Q8_1);
+            return;
+        }
         unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
                              (float *) mul_node->data, k, nc,
                              unary_stride / sizeof(float), other_stride / sizeof(float), stream);

@@ -200,6 +200,92 @@ static inline __device__ void bitonic_step(const float * x_row, int * dst_row, c
 // (k, j) stage runs all owned columns before the barrier; a pair
 // (col, col ^ j) is exchanged by the owner of its lower index only.
 template<ggml_sort_order order>
+static inline __device__ bool argsort_should_swap(const float va, const int ia, const float vb, const int ib, const int ncols, const bool ascending_dir) {
+    if (ascending_dir) {
+        return ia >= ncols || (ib < ncols && (order == GGML_SORT_ORDER_ASC ? va > vb : va < vb));
+    } else {
+        return ib >= ncols || (ia < ncols && (order == GGML_SORT_ORDER_ASC ? va < vb : va > vb));
+    }
+}
+
+#if defined(GGML_USE_HIP) && !defined(RDNA)
+// Single wave64 pure-register bitonic sort for ncols_pad <= 64 (zero LDS, zero barriers, zero global re-reads)
+template<ggml_sort_order order>
+static __global__ void k_argsort_f32_i32_wave64(const float * __restrict__ x, int * __restrict__ dst, const int ncols, const int ncols_pad) {
+    const int row = blockIdx.x;
+    const int lane = threadIdx.x;
+    const float * x_row = x + row * ncols;
+
+    int   idx = lane;
+    float val = (lane < ncols) ? x_row[lane] : 0.0f;
+
+    for (int k = 2; k <= ncols_pad; k <<= 1) {
+        const bool asc_dir = (lane & k) == 0;
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int   p_idx = __shfl_xor(idx, j, 64);
+            const float p_val = __shfl_xor(val, j, 64);
+            const bool  is_lo = (lane & j) == 0;
+            // Lower lane evaluates (lo, hi); upper lane mirrors the exact same swap decision
+            const float va = is_lo ? val   : p_val;
+            const int   ia = is_lo ? idx   : p_idx;
+            const float vb = is_lo ? p_val : val;
+            const int   ib = is_lo ? p_idx : idx;
+            const bool  dir = is_lo ? asc_dir : (((lane ^ j) & k) == 0);
+            if (argsort_should_swap<order>(va, ia, vb, ib, ncols, dir)) {
+                val = p_val;
+                idx = p_idx;
+            }
+        }
+    }
+
+    if (lane < ncols) {
+        dst[row * ncols + lane] = idx;
+    }
+}
+#endif
+
+// LDS-cached (val, idx) bitonic sort: eliminates repeated global memory gathers during bitonic stages
+template<ggml_sort_order order>
+static __global__ void k_argsort_f32_i32_lds(const float * __restrict__ x, int * __restrict__ dst, const int ncols, const int ncols_pad) {
+    const int row = blockIdx.x;
+    const float * x_row = x + row * ncols;
+    extern __shared__ char smem[];
+    int   * dst_row = (int   *) smem;
+    float * val_row = (float *) (dst_row + ncols_pad);
+
+    for (int col = threadIdx.x; col < ncols_pad; col += blockDim.x) {
+        dst_row[col] = col;
+        val_row[col] = (col < ncols) ? x_row[col] : 0.0f;
+    }
+    __syncthreads();
+
+    for (int k = 2; k <= ncols_pad; k *= 2) {
+        for (int j = k / 2; j > 0; j /= 2) {
+            for (int col = threadIdx.x; col < ncols_pad; col += blockDim.x) {
+                const int ixj = col ^ j;
+                if (ixj > col) {
+                    const int   ia = dst_row[col];
+                    const int   ib = dst_row[ixj];
+                    const float va = val_row[col];
+                    const float vb = val_row[ixj];
+                    if (argsort_should_swap<order>(va, ia, vb, ib, ncols, (col & k) == 0)) {
+                        dst_row[col] = ib;
+                        dst_row[ixj] = ia;
+                        val_row[col] = vb;
+                        val_row[ixj] = va;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int col = threadIdx.x; col < ncols; col += blockDim.x) {
+        dst[row * ncols + col] = dst_row[col];
+    }
+}
+
+template<ggml_sort_order order>
 static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int ncols, int ncols_pad) {
     const int row = blockIdx.x;
 
@@ -249,10 +335,38 @@ void argsort_f32_i32_cuda_bitonic(const float *   x,
     // thread beyond it; shared memory is the remaining bound
     const dim3 block_dims(ncols_pad < CUDA_ARGSORT_BLOCK_SIZE ? ncols_pad : CUDA_ARGSORT_BLOCK_SIZE, 1, 1);
     const dim3 block_nums(nrows, 1, 1);
+#if defined(GGML_USE_HIP)
+    if (ncols_pad <= 64 && ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size == 64) {
+        const dim3 w64_block(64, 1, 1);
+        if (order == GGML_SORT_ORDER_ASC) {
+            k_argsort_f32_i32_wave64<GGML_SORT_ORDER_ASC><<<block_nums, w64_block, 0, stream>>>(x, dst, ncols, ncols_pad);
+        } else if (order == GGML_SORT_ORDER_DESC) {
+            k_argsort_f32_i32_wave64<GGML_SORT_ORDER_DESC><<<block_nums, w64_block, 0, stream>>>(x, dst, ncols, ncols_pad);
+        } else {
+            GGML_ABORT("fatal error");
+        }
+        return;
+    }
+#endif
+    const size_t smpb = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
+    const size_t shared_mem_lds = ncols_pad * (sizeof(int) + sizeof(float));
+    if (shared_mem_lds <= smpb) {
+        if (order == GGML_SORT_ORDER_ASC) {
+            k_argsort_f32_i32_lds<GGML_SORT_ORDER_ASC>
+                <<<block_nums, block_dims, shared_mem_lds, stream>>>(x, dst, ncols, ncols_pad);
+        } else if (order == GGML_SORT_ORDER_DESC) {
+            k_argsort_f32_i32_lds<GGML_SORT_ORDER_DESC>
+                <<<block_nums, block_dims, shared_mem_lds, stream>>>(x, dst, ncols, ncols_pad);
+        } else {
+            GGML_ABORT("fatal error");
+        }
+        return;
+    }
+
     const size_t shared_mem = ncols_pad * sizeof(int);
 
     // FIXME: this limit could be raised by ~2-4x on Ampere or newer
-    GGML_ASSERT(shared_mem <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+    GGML_ASSERT(shared_mem <= smpb);
 
     if (order == GGML_SORT_ORDER_ASC) {
         k_argsort_f32_i32<GGML_SORT_ORDER_ASC>

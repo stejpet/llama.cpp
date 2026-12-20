@@ -1037,8 +1037,15 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return kv_rows || gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
     }
 
-    // without a bias only the MMA and vec kernels read K/V through kv_rows
+    // without a bias only the MMA, vec, and GCN tile (DKQ=DV=256 GQA8) kernels read K/V through kv_rows
     if (kv_rows) {
+        if (GGML_CUDA_CC_IS_GCN(cc) && mask && Q->ne[0] == 256 && V->ne[0] == 256 && gqa_opt_applies && gqa_ratio % 8 == 0) {
+            float logit_softcap = 0.0f;
+            memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+            if (logit_softcap == 0.0f) {
+                return BEST_FATTN_KERNEL_TILE;
+            }
+        }
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
@@ -1056,8 +1063,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
     }
 
-    // On RDNA4 and RDNA3 the tile kernel is used for q4_0 and q8_0 K/V with GQA and few Q columns, its configs were tuned on RDNA4.
-    if ((GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc)) && ggml_cuda_flash_attn_ext_tile_shall_use_quant(cc, dst)) {
+    // On RDNA4, RDNA3, and GCN (gfx900) the tile kernel is used for q4_0 and q8_0 K/V with GQA and few Q columns.
+    if ((GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_GCN(cc)) && ggml_cuda_flash_attn_ext_tile_shall_use_quant(cc, dst)) {
         return BEST_FATTN_KERNEL_TILE;
     }
 

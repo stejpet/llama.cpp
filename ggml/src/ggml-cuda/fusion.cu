@@ -1,3 +1,4 @@
+#include "common-reduce.cuh"
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
@@ -2032,6 +2033,53 @@ static __global__ void fused_sigmoid_mul_add_f32_vec4(
     reinterpret_cast<float4 *>(dst)[it * sd1_4 + i4] = make_float4(
         mv.x + sv.x * g, mv.y + sv.y * g, mv.z + sv.z * g, mv.w + sv.w * g);
 }
+
+static __global__ void fused_dot_sigmoid_mul_add_f32_vec4(
+        const float * __restrict__ w,
+        const float * __restrict__ x,
+        const float * __restrict__ moe_out,
+        const float * __restrict__ shexp,
+        float * __restrict__ dst,
+        const int64_t ne0_4,
+        const int64_t sx1_4,
+        const int64_t sm1_4,
+        const int64_t ss1_4,
+        const int64_t sd1_4) {
+    const int tid  = threadIdx.x; // 0..255 (4 wave64s)
+    const int lane = tid & 63;
+    const int wid  = tid >> 6;
+    const int64_t it = blockIdx.y;
+
+    const float4 * w4 = reinterpret_cast<const float4 *>(w);
+    const float4 * x4 = reinterpret_cast<const float4 *>(x) + it * sx1_4;
+    float dot = 0.0f;
+    for (int64_t i4 = tid; i4 < ne0_4; i4 += 256) {
+        const float4 wv = w4[i4];
+        const float4 xv = x4[i4];
+        dot += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+    }
+    dot = warp_reduce_sum<64, true>(dot);
+    __shared__ float smem[4];
+    if (lane == 0) {
+        smem[wid] = dot;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float total = smem[0] + smem[1] + smem[2] + smem[3];
+        smem[0] = 1.0f / (1.0f + __expf(-total));
+    }
+    __syncthreads();
+    const float g = smem[0];
+
+    const float4 * m4 = reinterpret_cast<const float4 *>(moe_out) + it * sm1_4;
+    const float4 * s4 = reinterpret_cast<const float4 *>(shexp)   + it * ss1_4;
+    float4       * d4 = reinterpret_cast<float4 *>(dst)           + it * sd1_4;
+    for (int64_t i4 = tid; i4 < ne0_4; i4 += 256) {
+        const float4 mv = m4[i4];
+        const float4 sv = s4[i4];
+        d4[i4] = make_float4(mv.x + sv.x * g, mv.y + sv.y * g, mv.z + sv.z * g, mv.w + sv.w * g);
+    }
+}
 #endif
 
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -2083,6 +2131,79 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
 #if defined(GGML_USE_HIP)
+    // Fuse MUL_MAT(w[ne0,1], x[ne0,nt]) -> SIGMOID -> MUL(shexp, sig) -> ADD(moe_out, mul) (-120 launches/tok on Qwen4!)
+    if (node->op == GGML_OP_MUL_MAT &&
+            node->type == GGML_TYPE_F32 && node->ne[0] == 1 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            node->ne[1] >= 1 && node->ne[1] <= 8 &&
+            node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
+            node->src[0]->ne[1] == 1 && node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
+            node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 &&
+            (node->src[0]->ne[0] % 4) == 0) {
+        auto next_non_noop = [&](int idx) -> int {
+            ++idx;
+            while (idx < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[idx])) {
+                ++idx;
+            }
+            return idx;
+        };
+        const int sig_idx = next_non_noop(i);
+        const int mul_idx = sig_idx < cgraph->n_nodes ? next_non_noop(sig_idx) : cgraph->n_nodes;
+        const int add_idx = mul_idx < cgraph->n_nodes ? next_non_noop(mul_idx) : cgraph->n_nodes;
+        if (add_idx < cgraph->n_nodes &&
+                cgraph->nodes[sig_idx]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[sig_idx]) == GGML_UNARY_OP_SIGMOID &&
+                cgraph->nodes[sig_idx]->src[0] == node &&
+                cgraph->nodes[mul_idx]->op == GGML_OP_MUL &&
+                cgraph->nodes[add_idx]->op == GGML_OP_ADD) {
+            ggml_tensor * sig_node = cgraph->nodes[sig_idx];
+            ggml_tensor * mul_node = cgraph->nodes[mul_idx];
+            ggml_tensor * add_node = cgraph->nodes[add_idx];
+            const ggml_tensor * w     = node->src[0];
+            const ggml_tensor * x     = node->src[1];
+            const ggml_tensor * shexp = (mul_node->src[1] == sig_node) ? mul_node->src[0] : (mul_node->src[0] == sig_node ? mul_node->src[1] : nullptr);
+            const ggml_tensor * moe   = (add_node->src[1] == mul_node) ? add_node->src[0] : (add_node->src[0] == mul_node ? add_node->src[1] : nullptr);
+            if (shexp != nullptr && moe != nullptr &&
+                    shexp->type == GGML_TYPE_F32 && moe->type == GGML_TYPE_F32 && add_node->type == GGML_TYPE_F32 &&
+                    shexp->ne[0] == w->ne[0] && moe->ne[0] == w->ne[0] &&
+                    shexp->ne[1] == node->ne[1] && moe->ne[1] == node->ne[1] &&
+                    shexp->ne[2] == 1 && shexp->ne[3] == 1 && moe->ne[2] == 1 && moe->ne[3] == 1 &&
+                    ggml_is_contiguous(w) && ggml_is_contiguous(x) &&
+                    ggml_is_contiguous(shexp) && ggml_is_contiguous(moe) && ggml_is_contiguous(add_node) &&
+                    (((uintptr_t) w->data & 0xF) == 0) && (((uintptr_t) x->data & 0xF) == 0) &&
+                    (((uintptr_t) moe->data & 0xF) == 0) && (((uintptr_t) shexp->data & 0xF) == 0) && (((uintptr_t) add_node->data & 0xF) == 0) &&
+                    ggml_node_has_n_uses(cgraph, i, 1) && ggml_node_has_n_uses(cgraph, sig_idx, 1) && ggml_node_has_n_uses(cgraph, mul_idx, 1)) {
+                // Safe aliasing: phase 1 finishes reading w & x before __syncthreads(); phase 2 is elementwise [i4]->[i4].
+                // Only reject partial overlap with moe/shexp (exact same base ptr is safe) or any overlap with w.
+                const bool w_ok     = !ggml_cuda_tensors_overlap(w, add_node);
+                const bool x_ok     = !ggml_cuda_tensors_overlap(x, add_node) || x->data == add_node->data;
+                const bool moe_ok   = !ggml_cuda_tensors_overlap(moe, add_node) || moe->data == add_node->data;
+                const bool shexp_ok = !ggml_cuda_tensors_overlap(shexp, add_node) || shexp->data == add_node->data;
+                // Also ensure any skipped view/noop nodes in (i, add_idx) don't depend on elided intermediates
+                bool noops_ok = true;
+                for (int k = i + 1; k < add_idx; ++k) {
+                    if (k == sig_idx || k == mul_idx) continue;
+                    const ggml_tensor * nd = cgraph->nodes[k];
+                    if (nd->src[0] == node || nd->src[0] == sig_node || nd->src[0] == mul_node) {
+                        noops_ok = false;
+                        break;
+                    }
+                }
+                if (w_ok && x_ok && moe_ok && shexp_ok && noops_ok) {
+                    const int64_t ne0_4 = w->ne[0] / 4;
+                    const int64_t nt    = node->ne[1];
+                    const dim3 bdims(256, 1, 1);
+                    const dim3 gdims(1, nt, 1);
+                    fused_dot_sigmoid_mul_add_f32_vec4<<<gdims, bdims, 0, cuda_ctx->stream()>>>(
+                        (const float *) w->data, (const float *) x->data,
+                        (const float *) moe->data, (const float *) shexp->data,
+                        (float *) add_node->data,
+                        ne0_4, x->nb[1] / 16, moe->nb[1] / 16, shexp->nb[1] / 16, add_node->nb[1] / 16);
+                    CUDA_CHECK(cudaGetLastError());
+                    return add_idx - i;
+                }
+            }
+        }
+    }
+
     // Fuse SIGMOID(gate[1,nt]) -> MUL(shexp[ne0,nt], sig) -> ADD(moe_out[ne0,nt], mul) (-80 launches/tok on Qwen4!)
     if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
             i + 2 < cgraph->n_nodes &&
@@ -2153,7 +2274,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 node->src[2]->ne[0] == node->ne[1] && node->src[2]->ne[1] == node->ne[2]) {
             const int total_nodes = 1 + match.node_count;
             const int output_idx  = i + total_nodes - 1;
-            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, total_nodes, &output_idx, 1)) {
+            if (ggml_node_has_n_uses(cgraph, i, 1) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, total_nodes, &output_idx, 1, /*may_alias=*/node->src[1])) {
                 ggml_cuda_mul_mat_vec_q_moe_down_fused(
                     *cuda_ctx, node->src[0], node->src[1], node->src[2],
                     match.expert_scale, match.weights, match.dst);
@@ -2866,7 +2988,9 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
     }
 
     const bool same_ne0 = (producer->ne[0] == src1->ne[0]);
-    const bool reshaped_ne0 = !same_ne0 && (producer->ne[0] % MATRIX_ROW_PADDING == 0) && (src1->ne[0] % producer->ne[0] == 0);
+    const bool reshaped_ne0 = !same_ne0 && (src1->ne[0] % producer->ne[0] == 0) &&
+        ((producer->ne[0] % MATRIX_ROW_PADDING == 0) ||
+         (producer->op == GGML_OP_MUL && producer->ne[0] % QK8_1 == 0 && src1->ne[0] % MATRIX_ROW_PADDING == 0));
     if (!same_ne0 && !reshaped_ne0) {
         return nullptr;
     }
@@ -2945,6 +3069,16 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
             continue;
         }
         ggml_tensor * mul = cgraph->nodes[i + 1];
+        if (node->op == GGML_OP_UNARY &&
+                (ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID || ggml_get_unary_op(node) == GGML_UNARY_OP_SILU) &&
+                mul->op == GGML_OP_MUL && (mul->src[0] == node || mul->src[1] == node)) {
+            mul->extra = nullptr;
+            const int64_t ne0 = mul->ne[0];
+            if (enabled && mul->type == GGML_TYPE_F32 && ne0 % QK8_1 == 0 && ne0 <= 4*4096) {
+                producers[mul] = { i, i + 1, -1, 1 };
+            }
+            continue;
+        }
         if (node->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
             continue;
         }
@@ -2977,8 +3111,9 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (it != producers.end() && j > it->second.prod_idx) {
             const int64_t p_ne0 = it->first->ne[0];
             const bool same_ne0 = (p_ne0 == src1->ne[0]);
-            const bool reshaped_ne0 = !same_ne0 && (p_ne0 % MATRIX_ROW_PADDING == 0) &&
-                (src1->ne[0] % p_ne0 == 0) && (ggml_nelements(it->first) == ggml_nelements(src1));
+            const bool reshaped_ne0 = !same_ne0 && (src1->ne[0] % p_ne0 == 0) && (ggml_nelements(it->first) == ggml_nelements(src1)) &&
+                ((p_ne0 % MATRIX_ROW_PADDING == 0) ||
+                 (it->first->op == GGML_OP_MUL && p_ne0 % QK8_1 == 0 && src1->ne[0] % MATRIX_ROW_PADDING == 0));
             if (same_ne0 || reshaped_ne0) {
                 it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
                 it->second.row_mult = std::max(it->second.row_mult, src1->ne[0] / p_ne0);

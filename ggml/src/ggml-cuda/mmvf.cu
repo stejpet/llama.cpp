@@ -648,6 +648,86 @@ static __global__ void mul_mat_vec_f_wave64_vec4(
         }
     }
 }
+
+// 4 wave64s cooperating on 1 row across K: gives 4x more waves/SIMD when nrows <= 512 (ffn_gate_inp [2048,256], index_q/k_proj)
+template <typename T, int ncols_dst, int nwarps_k>
+__launch_bounds__(64 * nwarps_k, 4)
+static __global__ void mul_mat_vec_f_wide_k_wave64(
+        const T * __restrict__ x,
+        const float * __restrict__ y,
+        float * __restrict__ dst,
+        const int ncols,
+        const int nrows,
+        const int stride_row,
+        const int stride_col_y,
+        const int stride_col_dst) {
+    const int row  = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int wid  = threadIdx.y;
+    const int tid  = wid * 64 + lane;
+    if (row >= nrows) {
+        return;
+    }
+
+    float sum[ncols_dst];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        sum[j] = 0.0f;
+    }
+
+    if constexpr (std::is_same_v<T, float>) {
+        const float4 * x4 = reinterpret_cast<const float4 *>(x + (int64_t) row * stride_row);
+        const int n4 = ncols >> 2;
+        for (int i = tid; i < n4; i += 64 * nwarps_k) {
+            const float4 xv = x4[i];
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const float4 yv = reinterpret_cast<const float4 *>(y + (int64_t) j * stride_col_y)[i];
+                sum[j] += xv.x * yv.x + xv.y * yv.y + xv.z * yv.z + xv.w * yv.w;
+            }
+        }
+    } else if constexpr (std::is_same_v<T, nv_bfloat16>) {
+        const uint4 * x8 = reinterpret_cast<const uint4 *>(x + (int64_t) row * stride_row);
+        const int n8 = ncols >> 3;
+        for (int i = tid; i < n8; i += 64 * nwarps_k) {
+            const uint4 xv = x8[i];
+            const float f0 = __uint_as_float((xv.x & 0xFFFFu) << 16);
+            const float f1 = __uint_as_float( xv.x & 0xFFFF0000u);
+            const float f2 = __uint_as_float((xv.y & 0xFFFFu) << 16);
+            const float f3 = __uint_as_float( xv.y & 0xFFFF0000u);
+            const float f4 = __uint_as_float((xv.z & 0xFFFFu) << 16);
+            const float f5 = __uint_as_float( xv.z & 0xFFFF0000u);
+            const float f6 = __uint_as_float((xv.w & 0xFFFFu) << 16);
+            const float f7 = __uint_as_float( xv.w & 0xFFFF0000u);
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const float4 * y4 = reinterpret_cast<const float4 *>(y + (int64_t) j * stride_col_y);
+                const float4 yv0 = y4[2 * i];
+                const float4 yv1 = y4[2 * i + 1];
+                sum[j] += f0 * yv0.x + f1 * yv0.y + f2 * yv0.z + f3 * yv0.w
+                        + f4 * yv1.x + f5 * yv1.y + f6 * yv1.z + f7 * yv1.w;
+            }
+        }
+    }
+
+    __shared__ float smem[ncols_dst][nwarps_k];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        sum[j] = warp_reduce_sum<64, true>(sum[j]);
+        if (lane == 0) {
+            smem[j][wid] = sum[j];
+        }
+    }
+    __syncthreads();
+    if (wid == 0 && lane < ncols_dst) {
+        float tot = 0.0f;
+#pragma unroll
+        for (int w = 0; w < nwarps_k; ++w) {
+            tot += smem[lane][w];
+        }
+        dst[(int64_t) lane * stride_col_dst + row] = tot;
+    }
+}
 #endif // defined(GGML_USE_HIP)
 
 template <typename T, typename type_acc, int ncols_dst, bool is_multi_token_id = false, typename T_y = float, typename T_dst = float>
@@ -722,6 +802,14 @@ void launch_mul_mat_vec_f_cuda(
                 (stride_row % align_elems) == 0 &&
                 (stride_col_y % align_elems) == 0 &&
                 (((uintptr_t) x & 0xF) == 0) && (((uintptr_t) y & 0xF) == 0)) {
+            if (nrows <= 256 && ncols >= 1024 && (ncols % (256 * align_elems)) == 0) {
+                constexpr int nwarps_k = 4;
+                const dim3 grid_dims(nrows, 1, 1);
+                mul_mat_vec_f_wide_k_wave64<T, ncols_dst, nwarps_k><<<grid_dims, dim3(64, nwarps_k, 1), 0, stream>>>(
+                    x, y, dst, (int) ncols, (int) nrows, (int) stride_row, (int) stride_col_y, (int) stride_col_dst);
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
             constexpr int nwarps_y = 4;
             const dim3 grid_dims((nrows + nwarps_y - 1) / nwarps_y, 1, 1);
             mul_mat_vec_f_wave64_vec4<T, ncols_dst, nwarps_y><<<grid_dims, dim3(64, nwarps_y, 1), 0, stream>>>(

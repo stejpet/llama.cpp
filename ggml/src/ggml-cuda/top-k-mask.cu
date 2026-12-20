@@ -168,34 +168,90 @@ static __global__ void top_k_rows_kernel(
 
     ggml_cuda_pdl_sync();
 
-    // the picks of the row, to rank each pick among them
-    extern __shared__ int32_t picks[];
-    for (int64_t j = threadIdx.x; j < n_top; j += blockDim.x) {
-        picks[j] = top_k_row[j*sk0];
+    // the picks of the row, plus cached per-pick rank and liveness in LDS
+    extern __shared__ int32_t smem_tkr[];
+    int32_t * picks = smem_tkr;
+    int32_t * ranks = smem_tkr + n_top;
+    int32_t * lives = smem_tkr + 2*n_top;
+    __shared__ int32_t perm_ok;
+
+    const int nt = int(n_top);
+    if (threadIdx.x == 0) {
+        perm_ok = (n_top == n_pick) ? 1 : 0;
+    }
+    for (int j = threadIdx.x; j < nt; j += blockDim.x) {
+        const int32_t p = top_k_row[int64_t(j)*sk0];
+        picks[j] = p;
+        ranks[j] = -1; // reuse as seen-marker for O(1) permutation check when n_top == n_pick
     }
     __syncthreads();
 
-    const int64_t e = int64_t(blockIdx.y)*blockDim.x + threadIdx.x;
-    if (e < n_res) {
+    if (n_top == n_pick) {
+        for (int j = threadIdx.x; j < nt; j += blockDim.x) {
+            const int32_t p = picks[j];
+            if (p >= 0 && p < nt) {
+                ranks[p] = 1;
+            } else {
+                perm_ok = 0;
+            }
+        }
+        __syncthreads();
+        for (int j = threadIdx.x; j < nt; j += blockDim.x) {
+            if (ranks[j] != 1) {
+                perm_ok = 0;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Compute per-pick rank and liveness ONCE per pick (not n_blk times per block!)
+    for (int k = threadIdx.x; k < nt; k += blockDim.x) {
+        const int32_t p = picks[k];
+        int32_t r;
+        if (perm_ok) {
+            r = p;
+        } else {
+            r = 0;
+            int j = 0;
+            for (; j + 3 < nt; j += 4) {
+                const int32_t pj0 = picks[j + 0];
+                const int32_t pj1 = picks[j + 1];
+                const int32_t pj2 = picks[j + 2];
+                const int32_t pj3 = picks[j + 3];
+                r += (pj0 < p || (pj0 == p && (j + 0) < k));
+                r += (pj1 < p || (pj1 == p && (j + 1) < k));
+                r += (pj2 < p || (pj2 == p && (j + 2) < k));
+                r += (pj3 < p || (pj3 == p && (j + 3) < k));
+            }
+            for (; j < nt; ++j) {
+                const int32_t pj = picks[j];
+                r += (pj < p || (pj == p && j < k));
+            }
+        }
+        bool live = p >= 0 && p < n_pick;
+        if (live && score) {
+            live = score[int64_t(p)*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY;
+        }
+        ranks[k] = r;
+        lives[k] = live ? 1 : 0;
+    }
+    __syncthreads();
+
+    const int64_t top_blk = n_top * n_blk;
+    const int64_t top_blk_extra = top_blk + n_extra;
+    for (int64_t e = threadIdx.x; e < n_res; e += blockDim.x) {
         int32_t c = -1;
         int64_t d = e;
-        if (e < n_top*n_blk) {
+        if (e < top_blk) {
             const int64_t k = e / n_blk;
-            const int32_t p = picks[k];
-            int64_t r = 0;
-            for (int64_t j = 0; j < n_top; ++j) {
-                r += picks[j] < p || (picks[j] == p && j < k);
+            const int64_t m = e - k * n_blk;
+            d = int64_t(ranks[k]) * n_blk + m;
+            if (lives[k]) {
+                const int32_t p = picks[k];
+                c = blocks ? blocks[m*sb0 + int64_t(p)*sb1] : p;
             }
-            d = r*n_blk + e % n_blk;
-            bool live = p >= 0 && p < n_pick;
-            if (live && score) {
-                live = score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY;
-            }
-            if (live) {
-                c = blocks ? blocks[(e % n_blk)*sb0 + p*sb1] : p;
-            }
-        } else if (e < n_top*n_blk + n_extra) {
-            c = extra[(e - n_top*n_blk)*se0 + i1*se1 + i2*se2 + i3*se3];
+        } else if (e < top_blk_extra) {
+            c = extra[(e - top_blk)*se0 + i1*se1 + i2*se2 + i3*se3];
         }
         if (c < 0 || c >= n_kv) {
             c = -1;
@@ -375,12 +431,11 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const size_t si = sizeof(int32_t);
     const size_t sf = sizeof(float);
 
-    const int block_size = 256;
+    const int block_size = top_k->ne[0] > 256 ? 512 : 256;
 
-    GGML_ASSERT((n_res + block_size - 1)/block_size <= 65535);
     const dim3 block_dims(block_size, 1, 1);
-    const dim3 grid_dims(ggml_nrows(dst), (n_res + block_size - 1)/block_size, 1);
-    const size_t smem = top_k->ne[0]*sizeof(int32_t);
+    const dim3 grid_dims(ggml_nrows(dst), 1, 1);
+    const size_t smem = 3*top_k->ne[0]*sizeof(int32_t);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, smem, ctx.stream());
 
     ggml_cuda_kernel_launch(top_k_rows_kernel<T>, launch_params,
