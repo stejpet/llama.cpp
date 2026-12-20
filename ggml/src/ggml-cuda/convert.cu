@@ -97,6 +97,106 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
 #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
 }
 
+#if defined(GGML_USE_HIP)
+// Wave64 GCN5/CDNA Q8_0 -> F16 dequantize:
+// 1 full wave64 (64 threads) per 2048-element (64-block = 544-int) tile -> ZERO s_barrier needed,
+// avoids Vega 10's 512-WG x 256-thread dispatch cliff, uses branchless v_alignbyte_b32 + bit-exact
+// FP16 RPM (1024 + u8 - 1152) * d + 4x 128-bit uint4 coalesced stores.
+template <bool need_check, bool has_rows>
+__launch_bounds__(64, 8)
+static __global__ void dequantize_block_q8_0_f16_wave64(const void * __restrict__ vx, half * __restrict__ y, const int64_t k,
+        const int32_t * __restrict__ rows, const int64_t n_rows) {
+#if defined(GCN5) || defined(CDNA)
+    constexpr int nint = (CUDA_Q8_0_NE_ALIGN / QK8_0) * sizeof(block_q8_0) / sizeof(int); // 544
+
+    const int64_t i01   = has_rows && blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
+    const int64_t ipart = has_rows ? blockIdx.y : blockIdx.x;
+
+    if (i01 < 0) {
+        return; // padding
+    }
+
+    const int64_t i0 = CUDA_Q8_0_NE_ALIGN * ipart;
+    const uint32_t * x0 = ((const uint32_t *) vx) + i01 * (k / QK8_0) * sizeof(block_q8_0) / sizeof(int) + ipart * nint;
+    const int tid = threadIdx.x; // 0..63 (single wave64)
+
+    __shared__ uint32_t vals[nint + 1]; // +1 pad so vals[q_off + 2] is always in-bounds
+
+    if constexpr (!need_check) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            vals[i * 64 + tid] = x0[i * 64 + tid];
+        }
+        if (tid < 32) {
+            vals[512 + tid] = x0[512 + tid];
+        }
+    } else {
+        const int64_t rem_bytes = (k - i0) * (int64_t)sizeof(block_q8_0) / QK8_0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int ix = i * 64 + tid;
+            if ((int64_t)sizeof(int) * ix < rem_bytes) {
+                vals[ix] = x0[ix];
+            }
+        }
+        if (tid < 32 && (int64_t)sizeof(int) * (512 + tid) < rem_bytes) {
+            vals[512 + tid] = x0[512 + tid];
+        }
+    }
+
+    __builtin_amdgcn_wave_barrier();
+
+    const half2 bias = __float2half2_rn(-1152.0f);
+    uint4 * y4 = reinterpret_cast<uint4 *>(y + i01 * k + i0);
+
+    auto cvt_pair = [&](const uint32_t packed_u, const half2 d2) -> uint32_t {
+        union { uint32_t u; half2 h; } v;
+        v.u = packed_u;
+        v.h = __hmul2(__hadd2(v.h, bias), d2);
+        return v.u;
+    };
+
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int t = p * 64 + tid;
+        if constexpr (need_check) {
+            if (i0 + t * 8 >= k) {
+                return;
+            }
+        }
+        const int b    = t >> 2; // 0..63 block_q8_0 index
+        const int s    = t & 3;  // 0..3  8-element sub-slice
+        const int odd  = b & 1;
+        const int base = (b >> 1) * 17;
+
+        const uint32_t d_word = vals[base + (odd << 3)];
+        const uint32_t d_u16  = (d_word >> (odd << 4)) & 0xFFFFu;
+        union { uint32_t u; half2 h; } dc;
+        dc.u = d_u16 | (d_u16 << 16);
+        const half2 d2 = dc.h;
+
+        const int q_off = base + (s << 1) + (odd ? 9 : 0);
+        const uint32_t w0 = vals[q_off];
+        const uint32_t w1 = vals[q_off + 1];
+        const uint32_t w2 = vals[q_off + 2];
+        const uint32_t sh = (1 - odd) << 1; // 2 if even block, 0 if odd block
+        const uint32_t u0 = __builtin_amdgcn_alignbyte(w1, w0, sh) ^ 0x80808080u;
+        const uint32_t u1 = __builtin_amdgcn_alignbyte(w2, w1, sh) ^ 0x80808080u;
+
+        y4[t] = make_uint4(
+            cvt_pair(__builtin_amdgcn_perm(0x64006400u, u0, 0x05010500u), d2),
+            cvt_pair(__builtin_amdgcn_perm(0x64006400u, u0, 0x05030502u), d2),
+            cvt_pair(__builtin_amdgcn_perm(0x64006400u, u1, 0x05010500u), d2),
+            cvt_pair(__builtin_amdgcn_perm(0x64006400u, u1, 0x05030502u), d2)
+        );
+    }
+#else
+    GGML_UNUSED_VARS(vx, y, k, rows, n_rows);
+    NO_DEVICE_CODE;
+#endif // defined(GCN5) || defined(CDNA)
+}
+#endif // defined(GGML_USE_HIP)
+
 template<typename dst_t>
 static __global__ void dequantize_block_q4_0(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
 
@@ -282,6 +382,17 @@ static void dequantize_block_cont_cuda(const void * __restrict__ vx, dst_t * __r
 
 static void dequantize_block_q8_0_f16_cuda(const void * __restrict__ vx, half * __restrict__ y, const int64_t k, cudaStream_t stream) {
     const int num_blocks = (k + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
+#if defined(GGML_USE_HIP)
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (cc >= GGML_CUDA_CC_VEGA && (GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc))) {
+        if (k % CUDA_Q8_0_NE_ALIGN == 0) {
+            dequantize_block_q8_0_f16_wave64<false, false><<<num_blocks, 64, 0, stream>>>(vx, y, k, nullptr, 0);
+        } else {
+            dequantize_block_q8_0_f16_wave64<true, false><<<num_blocks, 64, 0, stream>>>(vx, y, k, nullptr, 0);
+        }
+        return;
+    }
+#endif
     if (k % CUDA_Q8_0_NE_ALIGN == 0) {
         const bool need_check = false;
         dequantize_block_q8_0_f16<need_check, false><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, k, nullptr, 0);
@@ -303,6 +414,17 @@ static void dequantize_block_q8_0_f16_rows_cuda(const void * vx, half * y, const
         return;
     }
     const dim3 num_blocks(n_rows + 1, nparts, 1);
+#if defined(GGML_USE_HIP)
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (cc >= GGML_CUDA_CC_VEGA && (GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc))) {
+        if (ne00 % CUDA_Q8_0_NE_ALIGN == 0) {
+            dequantize_block_q8_0_f16_wave64<false, true><<<num_blocks, 64, 0, stream>>>(vx, y, ne00, rows, n_rows);
+        } else {
+            dequantize_block_q8_0_f16_wave64<true, true><<<num_blocks, 64, 0, stream>>>(vx, y, ne00, rows, n_rows);
+        }
+        return;
+    }
+#endif
     if (ne00 % CUDA_Q8_0_NE_ALIGN == 0) {
         const bool need_check = false;
         dequantize_block_q8_0_f16<need_check, true><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);

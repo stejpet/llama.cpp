@@ -579,22 +579,33 @@ __global__ void k_topk_bm_threshold(
     s_v[tid] = v;
     __syncthreads();
 
-    // 256-element descending bitonic sort
+    // 256-element descending bitonic sort using in-warp __shfl_xor for stride < WARP_SIZE
+    float reg_v = s_v[tid];
     for (int size = 2; size <= TOPK_BM_BLOCKS; size <<= 1) {
         for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            const int partner = tid ^ stride;
-            if (partner > tid) {
+            if (stride < WARP_SIZE) {
+#if defined(GGML_USE_HIP)
+                float ov = __shfl_xor(reg_v, stride, WARP_SIZE);
+#else
+                float ov = __shfl_xor_sync(0xffffffff, reg_v, stride, WARP_SIZE);
+#endif
                 const bool desc = ((tid & size) == 0);
-                float a = s_v[tid];
-                float b = s_v[partner];
-                if (desc ? (a < b) : (a > b)) {
-                    s_v[tid]     = b;
-                    s_v[partner] = a;
-                }
+                const bool take_max = (tid & stride) == 0 ? desc : !desc;
+                reg_v = take_max ? fmaxf(reg_v, ov) : fminf(reg_v, ov);
+            } else {
+                s_v[tid] = reg_v;
+                __syncthreads();
+                const int partner = tid ^ stride;
+                const bool desc = ((tid & size) == 0);
+                const bool take_max = (tid & stride) == 0 ? desc : !desc;
+                float ov = s_v[partner];
+                reg_v = take_max ? fmaxf(reg_v, ov) : fminf(reg_v, ov);
+                __syncthreads();
             }
-            __syncthreads();
         }
     }
+    s_v[tid] = reg_v;
+    __syncthreads();
 
     if (tid == 0) {
         tau_out[row] = s_nan ? NAN : s_v[k - 1];
@@ -664,6 +675,98 @@ __global__ void k_topk_finalize_bitonic512(
     const float *   in_v = cand_vals + (size_t) row * TOPK_MAX_CANDS;
     const int32_t * in_i = cand_ids  + (size_t) row * TOPK_MAX_CANDS;
 
+    // Choose smallest power-of-2 sort size >= cnt (64, 128, 256, or 512)
+    int sort_sz = WARP_SIZE;
+    while (sort_sz < cnt) {
+        sort_sz <<= 1;
+    }
+
+    // Ultra-fast single-warp path (cnt <= 64 on gfx900: ZERO __syncthreads()!)
+    if (sort_sz == WARP_SIZE) {
+        if (tid < WARP_SIZE) {
+            float   rv = (tid < cnt) ? in_v[tid] : -INFINITY;
+            int32_t ri = (tid < cnt) ? in_i[tid] : INT_MAX;
+            for (int size = 2; size <= WARP_SIZE; size <<= 1) {
+                for (int stride = size >> 1; stride > 0; stride >>= 1) {
+#if defined(GGML_USE_HIP)
+                    float   ov = __shfl_xor(rv, stride, WARP_SIZE);
+                    int32_t oi = __shfl_xor(ri, stride, WARP_SIZE);
+#else
+                    float   ov = __shfl_xor_sync(0xffffffff, rv, stride, WARP_SIZE);
+                    int32_t oi = __shfl_xor_sync(0xffffffff, ri, stride, WARP_SIZE);
+#endif
+                    const bool desc = ((tid & size) == 0);
+                    const bool want_better = ((tid & stride) == 0) ? desc : !desc;
+                    const bool ov_better = topk_pair_better(ov, oi, rv, ri);
+                    if (want_better ? ov_better : !ov_better) {
+                        rv = ov;
+                        ri = oi;
+                    }
+                }
+            }
+            if (tid < k) {
+                if (out_vals) {
+                    out_vals[row * k + tid] = rv;
+                }
+                out_ids[row * k + tid] = ri;
+            }
+        }
+        return;
+    }
+
+    if (sort_sz <= 256) {
+        // 1 element per thread for tid < sort_sz, using in-warp __shfl_xor for stride < WARP_SIZE
+        float   rv = (tid < cnt) ? in_v[tid] : -INFINITY;
+        int32_t ri = (tid < cnt) ? in_i[tid] : INT_MAX;
+        for (int size = 2; size <= sort_sz; size <<= 1) {
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                if (stride < WARP_SIZE) {
+#if defined(GGML_USE_HIP)
+                    float   ov = __shfl_xor(rv, stride, WARP_SIZE);
+                    int32_t oi = __shfl_xor(ri, stride, WARP_SIZE);
+#else
+                    float   ov = __shfl_xor_sync(0xffffffff, rv, stride, WARP_SIZE);
+                    int32_t oi = __shfl_xor_sync(0xffffffff, ri, stride, WARP_SIZE);
+#endif
+                    const bool desc = ((tid & size) == 0);
+                    const bool want_better = ((tid & stride) == 0) ? desc : !desc;
+                    const bool ov_better = topk_pair_better(ov, oi, rv, ri);
+                    if (want_better ? ov_better : !ov_better) {
+                        rv = ov;
+                        ri = oi;
+                    }
+                } else {
+                    if (tid < sort_sz) {
+                        s_v[tid] = rv;
+                        s_i[tid] = ri;
+                    }
+                    __syncthreads();
+                    if (tid < sort_sz) {
+                        const int partner = tid ^ stride;
+                        float   ov = s_v[partner];
+                        int32_t oi = s_i[partner];
+                        const bool desc = ((tid & size) == 0);
+                        const bool want_better = ((tid & stride) == 0) ? desc : !desc;
+                        const bool ov_better = topk_pair_better(ov, oi, rv, ri);
+                        if (want_better ? ov_better : !ov_better) {
+                            rv = ov;
+                            ri = oi;
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+        if (tid < k) {
+            if (out_vals) {
+                out_vals[row * k + tid] = rv;
+            }
+            out_ids[row * k + tid] = ri;
+        }
+        return;
+    }
+
+    // 512-element fallback (rare: cnt in 257..512)
     const int p0 = tid;
     const int p1 = tid + 256;
     s_v[p0] = (p0 < cnt) ? in_v[p0] : -INFINITY;
@@ -672,7 +775,6 @@ __global__ void k_topk_finalize_bitonic512(
     s_i[p1] = (p1 < cnt) ? in_i[p1] : INT_MAX;
     __syncthreads();
 
-    // 512-element descending bitonic sort (2 elements/thread = 256 compare-exchanges/stage)
     for (int size = 2; size <= TOPK_MAX_CANDS; size <<= 1) {
         for (int stride = size >> 1; stride > 0; stride >>= 1) {
             const int half = stride;
@@ -730,20 +832,25 @@ static bool top_k_fast_small_k_launch(
         return false;
     }
 
-    ggml_cuda_pool_alloc<float>   bmax      (pool, (size_t) nrows * TOPK_BM_BLOCKS);
-    ggml_cuda_pool_alloc<float>   tau       (pool, (size_t) nrows);
-    ggml_cuda_pool_alloc<int32_t> cand_count(pool, (size_t) nrows);
-    ggml_cuda_pool_alloc<float>   cand_vals (pool, (size_t) nrows * TOPK_MAX_CANDS);
-    ggml_cuda_pool_alloc<int32_t> cand_ids  (pool, (size_t) nrows * TOPK_MAX_CANDS);
+    const size_t n_bmax  = (size_t) nrows * TOPK_BM_BLOCKS;
+    const size_t n_cands = (size_t) nrows * TOPK_MAX_CANDS;
+    const size_t n_row_pad = ((size_t) nrows + 63u) & ~size_t(63u);
+    const size_t total_f32 = n_bmax + n_row_pad + n_row_pad + n_cands + n_cands;
+    ggml_cuda_pool_alloc<float> scratch(pool, total_f32);
+    float *   bmax       = scratch.get();
+    float *   tau        = bmax + n_bmax;
+    int32_t * cand_count = (int32_t *) (tau + n_row_pad);
+    float *   cand_vals  = (float *)   (cand_count + n_row_pad);
+    int32_t * cand_ids   = (int32_t *) (cand_vals + n_cands);
 
     k_topk_bm_pass1<<<dim3(TOPK_BM_BLOCKS, nrows), TOPK_BM_THREADS, 0, stream>>>(
-            src, bmax.get(), ncols);
+            src, bmax, ncols);
     k_topk_bm_threshold<<<dim3(1, nrows), TOPK_BM_BLOCKS, 0, stream>>>(
-            bmax.get(), tau.get(), cand_count.get(), k);
+            bmax, tau, cand_count, k);
     k_topk_threshold_gather<<<dim3(TOPK_GATHER_BLOCKS, nrows), TOPK_GATHER_THREADS, 0, stream>>>(
-            src, tau.get(), cand_vals.get(), cand_ids.get(), cand_count.get(), ncols);
+            src, tau, cand_vals, cand_ids, cand_count, ncols);
     k_topk_finalize_bitonic512<<<dim3(1, nrows), 256, 0, stream>>>(
-            cand_vals.get(), cand_ids.get(), cand_count.get(), tau.get(), out_vals_d, out_ids_d, k);
+            cand_vals, cand_ids, cand_count, tau, out_vals_d, out_ids_d, k);
     return true;
 }
 
