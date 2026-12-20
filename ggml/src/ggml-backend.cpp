@@ -2284,7 +2284,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         if (split_backend->iface.set_tensor_async != NULL &&
                 ggml_backend_buffer_is_host(input_buf) &&
                 !ggml_backend_buffer_is_host(dst_buf) &&
-                nbytes_in > 0 && nbytes_in <= 16384 &&
+                nbytes_in > 0 && nbytes_in <= 262144 &&
                 input->type == input_cpy->type &&
                 ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) &&
                 strncmp(ggml_backend_name(split_backend), "ROCm", 4) == 0) {
