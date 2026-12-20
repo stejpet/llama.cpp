@@ -1026,24 +1026,54 @@ static __global__ void mul_mat_vec_q(
     // sum up partial sums and write back result, dst_row0 is of the type of dst
     const auto write_back = [&](auto * dst_row0) {
         typedef std::remove_pointer_t<decltype(dst_row0)> dst_t;
+#if defined(__gfx900__)
+        if constexpr (ncols_dst * rows_per_cuda_block >= 2) {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+#pragma unroll
+                    for (int l = 0; l < nwarps-1; ++l) {
+                        tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+                        if constexpr (has_fusion) {
+                            if (use_gate) {
+                                tmp_gate[j][i] += tmp_shared_gate[l][j][i][threadIdx.x];
+                            }
+                        }
+                    }
+                }
+            }
+            warp_reduce_sum_interleaved<warp_size, ncols_dst * rows_per_cuda_block>(&tmp[0][0]);
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    warp_reduce_sum_interleaved<warp_size, ncols_dst * rows_per_cuda_block>(&tmp_gate[0][0]);
+                }
+            }
+        }
+#endif
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
+#if defined(__gfx900__)
+                if constexpr (ncols_dst * rows_per_cuda_block < 2)
+#endif
+                {
 #pragma unroll
-                for (int l = 0; l < nwarps-1; ++l) {
-                    tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
-                    if constexpr (has_fusion) {
-                        if (use_gate) {
-                            tmp_gate[j][i] += tmp_shared_gate[l][j][i][threadIdx.x];
+                    for (int l = 0; l < nwarps-1; ++l) {
+                        tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+                        if constexpr (has_fusion) {
+                            if (use_gate) {
+                                tmp_gate[j][i] += tmp_shared_gate[l][j][i][threadIdx.x];
+                            }
                         }
                     }
-                }
 
-                tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        tmp_gate[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[j][i]) : warp_reduce_sum<warp_size>(tmp_gate[j][i]);
+                    tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_gate[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[j][i]) : warp_reduce_sum<warp_size>(tmp_gate[j][i]);
+                        }
                     }
                 }
 
@@ -1435,11 +1465,18 @@ static __global__ void mul_mat_vec_q8_0_wide_k_wave64(
     }
 
     __shared__ float smem[nwarps][ncols_dst];
-#pragma unroll
-    for (int j = 0; j < ncols_dst; ++j) {
-        float wsum = warp_reduce_sum<64, true>(acc[j]);
+    if constexpr (ncols_dst >= 2) {
+        warp_reduce_sum_interleaved<64, ncols_dst>(acc);
         if (lane == 0) {
-            smem[wid][j] = wsum;
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                smem[wid][j] = acc[j];
+            }
+        }
+    } else {
+        float wsum = warp_reduce_sum<64, true>(acc[0]);
+        if (lane == 0) {
+            smem[wid][0] = wsum;
         }
     }
     __syncthreads();

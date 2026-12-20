@@ -1154,6 +1154,9 @@ static __global__ void flash_attn_tile(
         }
 
         const float rowsum = gridDim.y == 1 ? KQ_sum[jc0] : 1.0f;
+#if defined(__gfx900__)
+        const float inv_rowsum = gridDim.y == 1 ? (rowsum == 0.0f ? 0.0f : __builtin_amdgcn_rcpf(rowsum)) : 1.0f;
+#endif
 
         const int j_dst_unrolled = ((sequence*int(ne01.z) + col_Q_0 + j)*ne02 + head0 + c)*gridDim.y + blockIdx.y;
 
@@ -1165,8 +1168,13 @@ static __global__ void flash_attn_tile(
 #pragma unroll
             for (int i1 = 0; i1 < cpy_ne_D; ++i1) {
                 tmp[i1] = __half22float2(VKQ[jc0*((DVp/2)/warp_size) + i0/warp_size + i1]);
+#if defined(__gfx900__)
+                tmp[i1].x *= inv_rowsum;
+                tmp[i1].y *= inv_rowsum;
+#else
                 tmp[i1].x = fattn_normalize(tmp[i1].x, rowsum);
                 tmp[i1].y = fattn_normalize(tmp[i1].y, rowsum);
+#endif
             }
             if (i0 + warp_size*cpy_ne_D <= DV/2 || i0 + threadIdx.x*cpy_ne_D < DV/2) {
                 ggml_cuda_memcpy_1<sizeof(tmp)>(&dst[j_dst_unrolled*DV + 2*i0 + threadIdx.x*(2*cpy_ne_D)], tmp);
@@ -1180,8 +1188,13 @@ static __global__ void flash_attn_tile(
 #pragma unroll
                 for (int i1 = 0; i1 < cpy_ne_D/2; ++i1) {
                     float2 & val = VKQ[jc0*((DVp/2)/warp_size) + i0/(2*warp_size) + i1];
+#if defined(__gfx900__)
+                    val.x *= inv_rowsum;
+                    val.y *= inv_rowsum;
+#else
                     val.x = fattn_normalize(val.x, rowsum);
                     val.y = fattn_normalize(val.y, rowsum);
+#endif
                 }
                 ggml_cuda_memcpy_1<cpy_ne_D*4>(
                     &dst[j_dst_unrolled*DV + i0 + threadIdx.x*cpy_ne_D],

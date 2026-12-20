@@ -43,7 +43,11 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
         const int  idx    = lane + i * warp_size;
         const bool active = !use_limit || (idx < limit);
         if (active) {
+#if defined(__gfx900__)
+            const float val = __expf(vals[i] - max_val);
+#else
             const float val = expf(vals[i] - max_val);
+#endif
             vals[i]         = val;
             sum += val;
         } else {
@@ -53,7 +57,11 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
 
     sum = warp_reduce_sum<warp_size>(sum);
 
+#if defined(__gfx900__)
+    const float inv_sum = __builtin_amdgcn_rcpf(sum);
+#else
     const float inv_sum = 1.0f / sum;
+#endif
 
 #pragma unroll
     for (int i = 0; i < experts_per_thread; i++) {
@@ -325,7 +333,11 @@ __global__ void topk_moe_cuda(const float *         logits,
                     ? (__ffsll((unsigned long long) eq_mask) - 1)
                     : (__ffs((unsigned int) eq_mask) - 1);
                 max_val = wmax;
+#if defined(__gfx900__)
+                max_expert = __builtin_amdgcn_readlane(max_expert, __builtin_amdgcn_readfirstlane(win_lane));
+#else
                 max_expert = ggml_cuda_shfl(max_expert, win_lane, warp_size);
+#endif
                 if ((int) threadIdx.x == win_lane) {
                     const int slot = max_expert / warp_size;
 #pragma unroll
@@ -370,7 +382,11 @@ __global__ void topk_moe_cuda(const float *         logits,
     } else if (config.with_norm) {
         wt_sum              = warp_reduce_sum<warp_size>(wt_sum);
         wt_sum              = max(wt_sum, clamp_val) + config.norm_bias;
+#if defined(__gfx900__)
+        const float inv_sum = __builtin_amdgcn_rcpf(wt_sum);
+#else
         const float inv_sum = 1.0f / wt_sum;
+#endif
 
         for (int i = 0; i < experts_per_thread; i++) {
             output_weights[i] *= inv_sum;

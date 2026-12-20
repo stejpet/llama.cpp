@@ -63,7 +63,14 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
             if constexpr (only_lane0_is_used) {
                 return ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x);
             } else {
+#if defined(__gfx900__)
+                union { T t; int i; } u;
+                u.t = x;
+                u.i = __builtin_amdgcn_readlane(u.i, 63);
+                return u.t;
+#else
                 return ggml_cuda_shfl(x, 63, 64);
+#endif
             }
         }
         if constexpr (width == 32) {
@@ -94,6 +101,48 @@ static __device__ __forceinline__ int warp_reduce_sum(int x) {
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ float warp_reduce_sum(float x) {
     return warp_reduce_sum_impl<float, width, only_lane0_is_used>(x);
+}
+
+// Interleaved multi-accumulator DPP warp_reduce_sum for Vega 10 (gfx900):
+// Runs each DPP stage in lockstep across N independent floats so the 2-cycle VALU->DPP hazard
+// is hidden by sibling accumulators (eliminates s_nop stalls) and broadcasts lane 63 via v_readlane_b32.
+template<int width, int N>
+static __device__ __forceinline__ void warp_reduce_sum_interleaved(float * vals) {
+#if defined(GGML_USE_HIP) && defined(__gfx900__)
+    if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size() && N >= 2) {
+        static_assert(width >= 2 && width <= 64 && (width & (width - 1)) == 0, "bad width");
+#pragma unroll
+        for (int k = 0; k < N; ++k) { vals[k] += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(vals[k]); }
+        if constexpr (width >= 4) {
+#pragma unroll
+            for (int k = 0; k < N; ++k) { vals[k] += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(vals[k]); }
+        }
+        if constexpr (width >= 8) {
+#pragma unroll
+            for (int k = 0; k < N; ++k) { vals[k] += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(vals[k]); }
+        }
+        if constexpr (width >= 16) {
+#pragma unroll
+            for (int k = 0; k < N; ++k) { vals[k] += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(vals[k]); }
+        }
+        if constexpr (width == 64) {
+#pragma unroll
+            for (int k = 0; k < N; ++k) { vals[k] += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(vals[k]); }
+#pragma unroll
+            for (int k = 0; k < N; ++k) { vals[k] += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31>(vals[k]); }
+#pragma unroll
+            for (int k = 0; k < N; ++k) { vals[k] = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(vals[k]), 63)); }
+        } else if constexpr (width == 32) {
+#pragma unroll
+            for (int k = 0; k < N; ++k) { vals[k] += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(vals[k]); }
+        }
+        return;
+    }
+#endif
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        vals[k] = warp_reduce_sum<width>(vals[k]);
+    }
 }
 
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>
@@ -149,6 +198,66 @@ static __device__ __forceinline__ float warp_reduce_max(float x) {
 #if defined(GGML_USE_HIP)
     if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
         static_assert(width >= 2 && width <= 64 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 64");
+#if defined(__gfx900__)
+        // Direct 1-insn v_max_f32_dpp with explicit 2-cycle VALU->DPP wait states (s_nop 1)
+        // + row_bcast + v_readlane_b32(63) for width==64 (eliminates 3x extra VALU + ds_bpermute!).
+        if constexpr (width == 2) {
+            asm("s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"
+                : "+v"(x));
+        } else if constexpr (width == 4) {
+            asm("s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+                "s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf"
+                : "+v"(x));
+        } else if constexpr (width == 8) {
+            asm("s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+                "s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n\t"
+                "s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf"
+                : "+v"(x));
+        } else if constexpr (width == 16) {
+            asm("s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+                "s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n\t"
+                "s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf\n\t"
+                "s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_ror:8 row_mask:0xf bank_mask:0xf"
+                : "+v"(x));
+        } else if constexpr (width == 32) {
+            asm("s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+                "s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n\t"
+                "s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf\n\t"
+                "s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_ror:8 row_mask:0xf bank_mask:0xf"
+                : "+v"(x));
+            x = fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x));
+        } else { // width == 64
+            asm("s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+                "s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n\t"
+                "s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf\n\t"
+                "s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_ror:8 row_mask:0xf bank_mask:0xf\n\t"
+                "s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_bcast:15 row_mask:0xa bank_mask:0xf\n\t"
+                "s_nop 1\n\t"
+                "v_max_f32_dpp %0, %0, %0 row_bcast:31 row_mask:0xc bank_mask:0xf"
+                : "+v"(x));
+            x = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), 63));
+        }
+        return x;
+#else
         x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x));
         if constexpr (width >= 4) {
             x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x));
@@ -166,6 +275,7 @@ static __device__ __forceinline__ float warp_reduce_max(float x) {
             x = fmaxf(x, ggml_cuda_shfl_xor(x, 32, 64));
         }
         return x;
+#endif
     } else
 #endif // defined(GGML_USE_HIP)
     {

@@ -40,7 +40,11 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, co
     float tmp = 0.0f;
     tmp += x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
     tmp = warp_reduce_sum<32>(tmp);
+#if defined(__gfx900__)
+    return __builtin_amdgcn_rsqf(tmp * (1.0f / 128.0f) + eps);
+#else
     return rsqrtf(tmp / 128 + eps);
+#endif
 }
 
 // T: type of q, k and v
@@ -129,7 +133,11 @@ gated_delta_net_cuda(const T *     q,
                 const float4 k0 = k4[off0];
                 const float4 k1 = k4[off1];
                 const float v_col    = pv[t * rep.sv2 + col];
+#if defined(__gfx900__)
+                const float g_val    = __expf(pgb[t * rep.sg2]);
+#else
                 const float g_val    = exp2f(pgb[t * rep.sg2] * LOG2E);
+#endif
                 const float beta_val = pgb[(rep.n_pend + t) * rep.sg2];
 
                 float kv_shard = s0.x * k0.x + s0.y * k0.y + s0.z * k0.z + s0.w * k0.w
@@ -178,19 +186,32 @@ gated_delta_net_cuda(const T *     q,
                              + q1.x*q1.x + q1.y*q1.y + q1.z*q1.z + q1.w*q1.w;
                 sum_k2 = warp_reduce_sum<16>(sum_k2);
                 sum_q2 = warp_reduce_sum<16>(sum_q2);
+#if defined(__gfx900__)
+                const float sk = __builtin_amdgcn_rsqf(sum_k2 * (1.0f / 128.0f) + rep.eps) * rep.qk_scale;
+                const float sq = __builtin_amdgcn_rsqf(sum_q2 * (1.0f / 128.0f) + rep.eps) * rep.qk_scale;
+#else
                 const float sk = rsqrtf(sum_k2 * (1.0f / 128.0f) + rep.eps) * rep.qk_scale;
                 const float sq = rsqrtf(sum_q2 * (1.0f / 128.0f) + rep.eps) * rep.qk_scale;
+#endif
 
                 k0.x *= sk; k0.y *= sk; k0.z *= sk; k0.w *= sk;
                 k1.x *= sk; k1.y *= sk; k1.z *= sk; k1.w *= sk;
                 q0.x *= sq; q0.y *= sq; q0.z *= sq; q0.w *= sq;
                 q1.x *= sq; q1.y *= sq; q1.z *= sq; q1.w *= sq;
 
+#if defined(__gfx900__)
+                beta_val = __builtin_amdgcn_rcpf(1.0f + __expf(-beta_val));
+
+                const float alpha = g_log + dt_h;
+                const float sp = (alpha > 20.0f) ? alpha
+                               : (alpha < -10.0f ? __expf(alpha) : __logf(1.0f + __expf(alpha)));
+#else
                 beta_val = 1.0f / (1.0f + exp2f(-beta_val * LOG2E));
 
                 const float alpha = g_log + dt_h;
                 const float sp = (alpha > 20.0f) ? alpha
                                : (alpha < -10.0f ? exp2f(alpha * LOG2E) : log2f(1.0f + exp2f(alpha * LOG2E)) * LN2);
+#endif
                 g_log = sp * a_h;
             }
 
@@ -212,7 +233,11 @@ gated_delta_net_cuda(const T *     q,
                 }
             }
 
+#if defined(__gfx900__)
+            const float g_val = __expf(g_log);
+#else
             const float g_val = exp2f(g_log * LOG2E);
+#endif
 
             float kv_shard = s0.x * k0.x + s0.y * k0.y + s0.z * k0.z + s0.w * k0.w
                            + s1.x * k1.x + s1.y * k1.y + s1.z * k1.z + s1.w * k1.w;
@@ -354,10 +379,17 @@ gated_delta_net_cuda(const T *     q,
                 q_reg[r] *= rep.qk_scale;
             }
 
+#if defined(__gfx900__)
+            beta_val = __builtin_amdgcn_rcpf(1.0f + __expf(-beta_val));
+
+            const float alpha = g_log + rep.dt[h_idx];
+            g_log = ((alpha > 20.0f) ? alpha : (alpha < -10.0f ? __expf(alpha) : __logf(1.0f + __expf(alpha)))) * rep.a[h_idx];
+#else
             beta_val = 1.0f / (1.0f + expf(-beta_val));
 
             const float alpha = g_log + rep.dt[h_idx];
             g_log = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * rep.a[h_idx];
+#endif
         }
 
         if constexpr (replay && !KDA) {
@@ -382,7 +414,11 @@ gated_delta_net_cuda(const T *     q,
         }
 
         if constexpr (!KDA) {
+#if defined(__gfx900__)
+            const float g_val = __expf(g_log);
+#else
             const float g_val = expf(g_log);
+#endif
 
             // kv[col] = (S^T @ k)[col] = sum_i S[i][col] * k[i]
             float kv_shard = 0.0f;

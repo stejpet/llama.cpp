@@ -155,12 +155,18 @@ static __global__ void gemm_f16_tn_64x64x32_splitk(
             }
         }
 
+        // LDS register ping-pong: overlap next kk's 2x ds_read_b128 (~20 cycles) with current 16x v_pk_fma_f16!
+        uint4 va_buf[2], vb_buf[2];
+        va_buf[0] = *reinterpret_cast<const uint4 *>(&As[0][tx * 4]);
+        vb_buf[0] = *reinterpret_cast<const uint4 *>(&Bs[0][ty * 4]);
 #pragma unroll
         for (int kk = 0; kk < 16; ++kk) {
-            const uint4 va = *reinterpret_cast<const uint4 *>(&As[kk][tx * 4]);
-            const uint4 vb = *reinterpret_cast<const uint4 *>(&Bs[kk][ty * 4]);
-            const half2 * av = reinterpret_cast<const half2 *>(&va);
-            const half2 * bv = reinterpret_cast<const half2 *>(&vb);
+            if (kk + 1 < 16) {
+                va_buf[(kk + 1) & 1] = *reinterpret_cast<const uint4 *>(&As[kk + 1][tx * 4]);
+                vb_buf[(kk + 1) & 1] = *reinterpret_cast<const uint4 *>(&Bs[kk + 1][ty * 4]);
+            }
+            const half2 * av = reinterpret_cast<const half2 *>(&va_buf[kk & 1]);
+            const half2 * bv = reinterpret_cast<const half2 *>(&vb_buf[kk & 1]);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
 #pragma unroll

@@ -42,7 +42,11 @@ struct fattn_bias_indexed {
 
 // ggml-cpu returns zero for the 0/0 of a fully masked query.
 static __device__ __forceinline__ float fattn_normalize(float value, float rowsum) {
+#if defined(__gfx900__)
+    return value == 0.0f && rowsum == 0.0f ? 0.0f : value * __builtin_amdgcn_rcpf(rowsum);
+#else
     return value == 0.0f && rowsum == 0.0f ? 0.0f : value/rowsum;
+#endif
 }
 
 using fattn_kernel_t = void (*)(

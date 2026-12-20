@@ -51,37 +51,54 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
     const half2 bias_q6 = __float2half2_rn(-1056.0f);
     const half2 bias_q8 = __float2half2_rn(-1152.0f);
 
-    for (int kb0 = kb0_start; kb0 < kb0_stop; ++kb0) {
-        // Batch all 4 bxi->d loads together to avoid 4x serial vmcnt(0) stalls.
-        uint16_t d_raw[4];
+    // Vega 10 SADDR addressing: uniform 64-bit SGPR base + single (size_t) u32 VGPR offset + const imm13.
+    // Triggers global_load_* v, v_off32, s[base] offset:imm13 + global_load_short_d16_hi with 0 spills!
+    const uint32_t row_stride_bytes = (uint32_t) __builtin_amdgcn_readfirstlane(stride_row_x) * (uint32_t) sizeof(block_q6_K);
+    const int offset_x_u  = __builtin_amdgcn_readfirstlane(offset_x);
+    const int kb0_start_u = __builtin_amdgcn_readfirstlane(kb0_start);
+    const int kb0_stop_u  = __builtin_amdgcn_readfirstlane(kb0_stop);
+    const int ncols_y_u   = __builtin_amdgcn_readfirstlane(ncols_y);
+    const int tile_imax_u = __builtin_amdgcn_readfirstlane(tile_x_i_max);
+
+    for (int kb0 = kb0_start_u; kb0 < kb0_stop_u; ++kb0) {
+        const char * x_kb0 = x + (size_t) (offset_x_u + kb0) * sizeof(block_q6_K);
+
+        // Load 4 FP16 block scales with SADDR + __halves2half2 -> global_load_ushort + global_load_short_d16_hi!
+        __half d_h[4];
 #pragma unroll
         for (int iter = 0; iter < 4; ++iter) {
-            int row = iter * 16 + row0;
-            if constexpr (fallback) {
-                row = min(row, tile_x_i_max);
+            if constexpr (!fallback) {
+                const char * xb = x_kb0 + (size_t) ((uint32_t) (iter * 16) * row_stride_bytes);
+                const uint32_t ro = (uint32_t) row0 * row_stride_bytes;
+                d_h[iter] = *reinterpret_cast<const __half *>(xb + (size_t) ro + offsetof(block_q6_K, d));
+            } else {
+                const uint32_t ro = (uint32_t) min(iter * 16 + row0, tile_imax_u) * row_stride_bytes;
+                d_h[iter] = *reinterpret_cast<const __half *>(x_kb0 + (size_t) ro + offsetof(block_q6_K, d));
             }
-            const block_q6_K * bxi = ggml_cuda_mmq_x_row<block_q6_K, false>(x, nullptr, offset_x + kb0, row, stride_row_x);
-            d_raw[iter] = *reinterpret_cast<const uint16_t *>(&bxi->d);
         }
-        // Pack 4 FP16 block scales into 2 half2 registers (-2 VGPRs right at the 64-VGPR 4-wave cliff!)
-        const half2 d_h2_01 = mmq_u32_to_half2((uint32_t) d_raw[0] | ((uint32_t) d_raw[1] << 16));
-        const half2 d_h2_23 = mmq_u32_to_half2((uint32_t) d_raw[2] | ((uint32_t) d_raw[3] << 16));
+        const half2 d_h2_01 = __halves2half2(d_h[0], d_h[1]);
+        const half2 d_h2_23 = __halves2half2(d_h[2], d_h[3]);
 
 #pragma unroll 1
         for (int h = 0; h < 2; ++h) {
-            const int * by0 = y + ncols_y * (kb0 * 2 + h) * sz;
+            const int * by0 = y + ncols_y_u * (kb0 * 2 + h) * sz;
 
             // Load ql and qh once per 128-element half (reused by both sub=0 and sub=1).
             int ql_arr[4], qh_arr[4];
+            const char * x_ql_h = x_kb0 + (size_t) (h * 64);
+            const char * x_qh_h = x_kb0 + (size_t) (h * 32);
 #pragma unroll
             for (int iter = 0; iter < 4; ++iter) {
-                int row = iter * 16 + row0;
-                if constexpr (fallback) {
-                    row = min(row, tile_x_i_max);
+                if constexpr (!fallback) {
+                    const size_t it_off = (size_t) ((uint32_t) (iter * 16) * row_stride_bytes);
+                    const uint32_t ro = (uint32_t) row0 * row_stride_bytes;
+                    ql_arr[iter] = *reinterpret_cast<const int *>((x_ql_h + it_off) + (size_t) (uint32_t) (ro + (uint32_t) (t * 4)));
+                    qh_arr[iter] = *reinterpret_cast<const int *>((x_qh_h + it_off) + (size_t) (uint32_t) (ro + (uint32_t) ((t & 7) * 4)) + offsetof(block_q6_K, qh));
+                } else {
+                    const uint32_t ro = (uint32_t) min(iter * 16 + row0, tile_imax_u) * row_stride_bytes;
+                    ql_arr[iter] = *reinterpret_cast<const int *>(x_ql_h + (size_t) (uint32_t) (ro + (uint32_t) (t * 4)));
+                    qh_arr[iter] = *reinterpret_cast<const int *>(x_qh_h + (size_t) (uint32_t) (ro + (uint32_t) ((t & 7) * 4)) + offsetof(block_q6_K, qh));
                 }
-                const block_q6_K * bxi = ggml_cuda_mmq_x_row<block_q6_K, false>(x, nullptr, offset_x + kb0, row, stride_row_x);
-                ql_arr[iter] = get_int_b4(bxi->ql, h * 16 + t);
-                qh_arr[iter] = get_int_b4(bxi->qh, h * 8 + (t & 7));
             }
 
             half2 acc[ncols_per_warp];
@@ -97,14 +114,17 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
                 // 1a. Issue X scales loads and Y (d8, qs) loads together before X unpack
                 //     so Y global latency overlaps with X unpack and ds_write2_b64!
                 int8_t sc_raw[4];
+                const char * x_sc_hs = x_kb0 + (size_t) (h * 8 + sub * 4);
 #pragma unroll
                 for (int iter = 0; iter < 4; ++iter) {
-                    int row = iter * 16 + row0;
-                    if constexpr (fallback) {
-                        row = min(row, tile_x_i_max);
+                    if constexpr (!fallback) {
+                        const size_t it_off = (size_t) ((uint32_t) (iter * 16) * row_stride_bytes);
+                        const uint32_t ro = (uint32_t) row0 * row_stride_bytes;
+                        sc_raw[iter] = *reinterpret_cast<const int8_t *>((x_sc_hs + it_off) + (size_t) (uint32_t) (ro + (uint32_t) (t >> 2)) + offsetof(block_q6_K, scales));
+                    } else {
+                        const uint32_t ro = (uint32_t) min(iter * 16 + row0, tile_imax_u) * row_stride_bytes;
+                        sc_raw[iter] = *reinterpret_cast<const int8_t *>(x_sc_hs + (size_t) (uint32_t) (ro + (uint32_t) (t >> 2)) + offsetof(block_q6_K, scales));
                     }
-                    const block_q6_K * bxi = ggml_cuda_mmq_x_row<block_q6_K, false>(x, nullptr, offset_x + kb0, row, stride_row_x);
-                    sc_raw[iter] = bxi->scales[h * 8 + sub * 4 + (t >> 2)];
                 }
 
                 const int kw_base = sub * 16;

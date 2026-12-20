@@ -219,7 +219,11 @@ static __global__ void rms_norm_f32(const T *     x,
                     }
                 }
                 tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+#if defined(__gfx900__)
+                const float scale = __builtin_amdgcn_rsqf(tmp * __builtin_amdgcn_rcpf((float) ncols) + eps);
+#else
                 const float scale = rsqrtf(tmp / ncols + eps);
+#endif
 
 #pragma unroll
                 for (int k = 0; k < vpt; k++) {
@@ -272,11 +276,20 @@ static __global__ void rms_norm_f32(const T *     x,
                         float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
                         amax = warp_reduce_max<8>(amax);
 
+#if defined(__gfx900__)
+                        const float d     = amax * (1.0f / 127.0f);
+                        const float inv_d = amax == 0.0f ? 0.0f : 127.0f * __builtin_amdgcn_rcpf(amax);
+                        const int8_t q0   = (int8_t) rintf(v.x * inv_d);
+                        const int8_t q1   = (int8_t) rintf(v.y * inv_d);
+                        const int8_t q2   = (int8_t) rintf(v.z * inv_d);
+                        const int8_t q3   = (int8_t) rintf(v.w * inv_d);
+#else
                         const float d = amax / 127.0f;
                         const int8_t q0 = amax == 0.0f ? 0 : roundf(v.x / d);
                         const int8_t q1 = amax == 0.0f ? 0 : roundf(v.y / d);
                         const int8_t q2 = amax == 0.0f ? 0 : roundf(v.z / d);
                         const int8_t q3 = amax == 0.0f ? 0 : roundf(v.w / d);
+#endif
 
                         const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
 
@@ -312,8 +325,12 @@ static __global__ void rms_norm_f32(const T *     x,
                 // sum up partial sums
                 tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
 
+#if defined(__gfx900__)
+                const float scale = __builtin_amdgcn_rsqf(tmp * __builtin_amdgcn_rcpf((float) ncols) + eps);
+#else
                 const float mean = tmp / ncols;
                 const float scale = rsqrtf(mean + eps);
+#endif
 
                 for (int col = tid; col < ncols; col += block_size) {
                     const float xi = ggml_cuda_cast<float>(xc[col]);

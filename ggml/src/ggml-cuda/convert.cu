@@ -618,6 +618,18 @@ static __global__ void convert_unary_cont_vec4(
 
     const cvt_vec4<src_t> xv = ((const cvt_vec4<src_t> *) vx)[i];
 
+#if defined(__gfx900__)
+    if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, half>) {
+        const auto h01 = __builtin_amdgcn_cvt_pkrtz(xv.v[0], xv.v[1]);
+        const auto h23 = __builtin_amdgcn_cvt_pkrtz(xv.v[2], xv.v[3]);
+        uint2 out2;
+        memcpy(&out2.x, &h01, 4);
+        memcpy(&out2.y, &h23, 4);
+        reinterpret_cast<uint2 *>(y)[i] = out2;
+        return;
+    }
+#endif
+
     cvt_vec4<dst_t> yv;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
