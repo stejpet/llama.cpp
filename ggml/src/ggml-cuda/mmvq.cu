@@ -5,6 +5,14 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "mmvq.cuh"
+
+#if defined(GGML_USE_HIP)
+extern bool ggml_hip_launch_q6_K_moe_gate_up_dedup(
+        const void * vx_up, const void * vx_gate, const void * vy, const int32_t * ids, float * dst,
+        uint32_t ncols_x, uint32_t nrows_x, uint3 nchannels_y, uint32_t nchannels_dst, uint32_t ncols_dst,
+        uint32_t stride_row_x, uint32_t stride_channel_x, uint32_t stride_channel_y, uint32_t stride_col_y,
+        uint32_t stride_channel_dst, uint32_t stride_col_dst, uint32_t ids_stride, cudaStream_t stream);
+#endif
 #include "convert.cuh"
 #include "quantize.cuh"
 #include "fusion.cuh"
@@ -1591,6 +1599,18 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, stride_channel_dst, stride_col_dst, ids_stride);
             CUDA_CHECK(cudaGetLastError());
             return;
+        }
+        if (has_ids && ncols_dst >= 2 && ncols_dst <= 4 && nsamples_dst == 1 && warp_size == 64 && type_dst == GGML_TYPE_F32 &&
+                fusion.gate != nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
+                fusion.shared_up == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr &&
+                fusion.glu_op == GGML_GLU_OP_SWIGLU) {
+            if (ggml_hip_launch_q6_K_moe_gate_up_dedup(
+                    vx, fusion.gate, vy, ids, (float *) dst,
+                    ncols_x, nrows_x, nchannels_y_fd, nchannels_dst, ncols_dst,
+                    stride_row_x, stride_channel_x, stride_channel_y, stride_col_y,
+                    stride_channel_dst, stride_col_dst, ids_stride, stream)) {
+                return;
+            }
         }
     }
 #endif
