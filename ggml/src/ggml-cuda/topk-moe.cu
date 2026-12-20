@@ -199,9 +199,18 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 
     // Weights and IDs can alias logits, so wait until every row in the block reads its logits.
-    __syncthreads();
+    if (blockDim.y > 1) {
+        __syncthreads();
+    }
 
-    if (!config.delayed_softmax) {
+    // When pre-softmax is followed by top-k normalization with no bias/groups/norm_bias,
+    // exp(x-m)/S is strictly monotonic and the full-vocab denominator S cancels out in normalization.
+    // Defer softmax to just the n_expert_used winners (32x fewer expf calls for 256 experts).
+    const bool deferred_norm_softmax =
+        !has_bias && !config.delayed_softmax && !config.use_sigmoid && !config.use_sqrt_softplus &&
+        config.with_norm && config.n_groups == 0 && config.norm_bias == 0.0f && clamp_val <= 1e-6f;
+
+    if (!config.delayed_softmax && !deferred_norm_softmax) {
         if (config.use_sigmoid) {
            sigmoid_warp_inplace<experts_per_thread, false>(wt, n_experts, threadIdx.x);
         } else if (config.use_sqrt_softplus) {
@@ -318,7 +327,13 @@ __global__ void topk_moe_cuda(const float *         logits,
                 max_val = wmax;
                 max_expert = ggml_cuda_shfl(max_expert, win_lane, warp_size);
                 if ((int) threadIdx.x == win_lane) {
-                    wt[max_expert / warp_size] = -INFINITY;
+                    const int slot = max_expert / warp_size;
+#pragma unroll
+                    for (int i = 0; i < experts_per_thread; i++) {
+                        if (i == slot) {
+                            wt[i] = -INFINITY;
+                        }
+                    }
                 }
             }
 #else
@@ -350,7 +365,9 @@ __global__ void topk_moe_cuda(const float *         logits,
         }
     }
 
-    if (config.with_norm) {
+    if (deferred_norm_softmax || config.delayed_softmax) {
+        softmax_warp_inplace<experts_per_thread, true>(output_weights, n_expert_used, threadIdx.x);
+    } else if (config.with_norm) {
         wt_sum              = warp_reduce_sum<warp_size>(wt_sum);
         wt_sum              = max(wt_sum, clamp_val) + config.norm_bias;
         const float inv_sum = 1.0f / wt_sum;
@@ -358,10 +375,6 @@ __global__ void topk_moe_cuda(const float *         logits,
         for (int i = 0; i < experts_per_thread; i++) {
             output_weights[i] *= inv_sum;
         }
-    }
-
-    if (config.delayed_softmax) {
-        softmax_warp_inplace<experts_per_thread, true>(output_weights, n_expert_used, threadIdx.x);
     }
 
 #pragma unroll
@@ -387,7 +400,7 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                                  const topk_moe_config       config) {
     GGML_ASSERT(!(config.with_norm && config.delayed_softmax) &&
                 "delayed softmax is not supported with weight normalization");
-    const int    rows_per_block = TOPK_MOE_ROWS_PER_BLOCK;
+    const int    rows_per_block = std::max(1, std::min(n_rows, TOPK_MOE_ROWS_PER_BLOCK));
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     dim3         grid_dims((n_rows + rows_per_block - 1) / rows_per_block, 1, 1);
     dim3         block_dims(warp_size, rows_per_block, 1);

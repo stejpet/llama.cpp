@@ -37,8 +37,9 @@ static __device__ void rope_yarn(
         // Get n-d magnitude scaling corrected for interpolation
         mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
     }
-    cos_theta = cosf(theta) * mscale;
-    sin_theta = sinf(theta) * mscale;
+    sincosf(theta, &sin_theta, &cos_theta);
+    cos_theta *= mscale;
+    sin_theta *= mscale;
     if (!forward) {
         sin_theta *= -1.0f;
     }
@@ -863,7 +864,7 @@ static __global__ void rms_norm_mul_rope(
 
                 const int pos_idx = supports_mrope && is_mrope ? rope_mrope_pos_idx(i0, channel, nchannels, sections, is_imrope) : channel;
 
-                const float theta_base  = pos[pos_idx]*powf(theta_scale, i0/2.0f);
+                const float theta_base  = pos[pos_idx]*exp2f(theta_scale * (i0 * 0.5f));
                 const float freq_factor = has_ff ? freq_factors[i0/2] : 1.0f;
 
                 float cos_theta;
@@ -904,7 +905,7 @@ static void rms_norm_mul_rope_cuda(
 
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
 
-    const float theta_scale = powf(freq_base, -2.0f/n_dims);
+    const float theta_scale = log2f(powf(freq_base, -2.0f/n_dims));
 
     const uint3 mul_ncols_packed     = init_fastdiv_values(mul_ncols);
     const uint3 mul_nrows_packed     = init_fastdiv_values(mul_nrows);

@@ -94,6 +94,146 @@ static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, c
 }
 
 // returns true if the GEMM applied the weight scale of dst
+#if defined(GGML_USE_HIP)
+// High-throughput gfx900 F16 TN GEMM with split-K (C = A^T * B) for small-M/N large-K shapes
+// (e.g. M=260, N=512, K=8192 hc_*_down_inject) where rocBLAS Tensile falls back to 3.4 TFLOPS MT16x16x24.
+// Tile: BM=64, BN=64, BK=32, 256 threads (16x16, 4x4 sub-tile), transposed LDS (ds_read_b128),
+// half2 v_pk_fma_f16 inner loop flushed to FP32 every BK=32 K-steps.
+template <int SPLIT_K>
+__launch_bounds__(256, 2)
+static __global__ void gemm_f16_tn_64x64x32_splitk(
+        const half * __restrict__ A,
+        const half * __restrict__ B,
+        float * __restrict__ C_partial,
+        const int M, const int N, const int K) {
+    const int bx = blockIdx.x;
+    const int by = blockIdx.y;
+    const int bz = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int tx = tid & 15; // 0..15 -> 4 M
+    const int ty = tid >> 4; // 0..15 -> 4 N
+
+    const int k_per_split = ((K / SPLIT_K) / 32) * 32;
+    const int k_start = bz * k_per_split;
+    const int k_end   = (bz == SPLIT_K - 1) ? K : (k_start + k_per_split);
+
+    __shared__ half2 As[16][68];
+    __shared__ half2 Bs[16][68];
+
+    float acc[4][4] = {};
+    const int lr = tid >> 2;       // 0..63
+    const int lc = (tid & 3) * 4;  // 0, 4, 8, 12 (half2)
+    const int gm = bx * 64 + lr;
+    const int gn = by * 64 + lr;
+
+    uint4 a0 = (k_start < k_end && gm < M) ? *reinterpret_cast<const uint4 *>(A + (size_t) gm * K + k_start + lc * 2) : make_uint4(0, 0, 0, 0);
+    uint4 b0 = (k_start < k_end && gn < N) ? *reinterpret_cast<const uint4 *>(B + (size_t) gn * K + k_start + lc * 2) : make_uint4(0, 0, 0, 0);
+
+    for (int k = k_start; k < k_end; k += 32) {
+        const half2 * ah = reinterpret_cast<const half2 *>(&a0);
+        const half2 * bh = reinterpret_cast<const half2 *>(&b0);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            As[lc + c][lr] = ah[c];
+            Bs[lc + c][lr] = bh[c];
+        }
+        __syncthreads();
+
+        if (k + 32 < k_end) {
+            a0 = (gm < M) ? *reinterpret_cast<const uint4 *>(A + (size_t) gm * K + k + 32 + lc * 2) : make_uint4(0, 0, 0, 0);
+            b0 = (gn < N) ? *reinterpret_cast<const uint4 *>(B + (size_t) gn * K + k + 32 + lc * 2) : make_uint4(0, 0, 0, 0);
+        }
+
+        half2 p[4][4];
+        const half2 z2 = __float2half2_rn(0.0f);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                p[i][j] = z2;
+            }
+        }
+
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const uint4 va = *reinterpret_cast<const uint4 *>(&As[kk][tx * 4]);
+            const uint4 vb = *reinterpret_cast<const uint4 *>(&Bs[kk][ty * 4]);
+            const half2 * av = reinterpret_cast<const half2 *>(&va);
+            const half2 * bv = reinterpret_cast<const half2 *>(&vb);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    p[i][j] = __hfma2(av[i], bv[j], p[i][j]);
+                }
+            }
+        }
+
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc[i][j] += __low2float(p[i][j]) + __high2float(p[i][j]);
+            }
+        }
+
+        __syncthreads();
+    }
+
+    float * C_slice = C_partial + (size_t) bz * M * N;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = by * 64 + ty * 4 + j;
+        if (col < N) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int row = bx * 64 + tx * 4 + i;
+                if (row < M) {
+                    C_slice[(size_t) col * M + row] = acc[i][j];
+                }
+            }
+        }
+    }
+}
+
+template <int SPLIT_K, typename dst_t>
+static __global__ void reduce_splitk_out(const float * __restrict__ C_partial, dst_t * __restrict__ C, const int64_t MN) {
+    const int64_t idx = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx + 3 < MN) {
+        float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int s = 0; s < SPLIT_K; ++s) {
+            const float4 v = *reinterpret_cast<const float4 *>(C_partial + (size_t) s * MN + idx);
+            sum.x += v.x;
+            sum.y += v.y;
+            sum.z += v.z;
+            sum.w += v.w;
+        }
+        if constexpr (std::is_same_v<dst_t, float>) {
+            *reinterpret_cast<float4 *>(C + idx) = sum;
+        } else {
+            C[idx + 0] = __float2half(sum.x);
+            C[idx + 1] = __float2half(sum.y);
+            C[idx + 2] = __float2half(sum.z);
+            C[idx + 3] = __float2half(sum.w);
+        }
+    } else {
+        for (int64_t i = idx; i < MN && i < idx + 4; ++i) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int s = 0; s < SPLIT_K; ++s) {
+                sum += C_partial[(size_t) s * MN + i];
+            }
+            if constexpr (std::is_same_v<dst_t, float>) {
+                C[i] = sum;
+            } else {
+                C[i] = __float2half(sum);
+            }
+        }
+    }
+}
+#endif
+
 template<ggml_type compute_type>
 static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     using traits = batched_mul_mat_traits<compute_type>;
@@ -268,6 +408,52 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                             alpha, a_ptr,    cu_data_type_a, s01,
                                    src1_ptr, cu_data_type_b, s11,
                             beta,  c_ptr,    cu_data_type,   ldc,
+                            cu_compute_type,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+        } else if constexpr (compute_type == GGML_TYPE_F16) {
+            // Only intercept K >= 4096 (e.g. M=260, K=8192 hc_*_down_inject where Tensile falls back to MT16x16x24);
+            // K=2048 already hits fast rocBLAS MT64x64x16 (199 us).
+            const bool use_vega_splitk =
+                ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VEGA &&
+                ne11 >= 32 && ne01 <= 512 && ne10 >= 4096 && (ne10 % 32 == 0) &&
+                s01 == ne10 && s11 == ne10 && ldc == ne01 &&
+                (((uintptr_t) src0_ptr | (uintptr_t) src1_ptr) & 15) == 0;
+            if (use_vega_splitk) {
+                const int64_t MN = ne01 * ne11;
+                const int64_t red_blocks = ((MN + 3) / 4 + 255) / 256;
+                if (ne10 >= 4096) {
+                    constexpr int SK = 16;
+                    ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+                    const dim3 grid((ne01 + 63) / 64, (ne11 + 63) / 64, SK);
+                    gemm_f16_tn_64x64x32_splitk<SK><<<grid, 256, 0, main_stream>>>(
+                        (const half *) src0_ptr, (const half *) src1_ptr, c_part.get(),
+                        (int) ne01, (int) ne11, (int) ne10);
+                    if (cu_data_type == CUDA_R_32F) {
+                        reduce_splitk_out<SK, float><<<red_blocks, 256, 0, main_stream>>>(c_part.get(), (float *) dst_ptr, MN);
+                    } else {
+                        reduce_splitk_out<SK, half><<<red_blocks, 256, 0, main_stream>>>(c_part.get(), (half *) dst_ptr, MN);
+                    }
+                } else {
+                    constexpr int SK = 8;
+                    ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+                    const dim3 grid((ne01 + 63) / 64, (ne11 + 63) / 64, SK);
+                    gemm_f16_tn_64x64x32_splitk<SK><<<grid, 256, 0, main_stream>>>(
+                        (const half *) src0_ptr, (const half *) src1_ptr, c_part.get(),
+                        (int) ne01, (int) ne11, (int) ne10);
+                    if (cu_data_type == CUDA_R_32F) {
+                        reduce_splitk_out<SK, float><<<red_blocks, 256, 0, main_stream>>>(c_part.get(), (float *) dst_ptr, MN);
+                    } else {
+                        reduce_splitk_out<SK, half><<<red_blocks, 256, 0, main_stream>>>(c_part.get(), (half *) dst_ptr, MN);
+                    }
+                }
+            } else {
+                CUBLAS_CHECK(
+                    cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                            ne01, ne11, ne10,
+                            alpha, src0_ptr, cu_data_type_a, s01,
+                                   src1_ptr, cu_data_type_b, s11,
+                            beta,   dst_ptr, cu_data_type,   ldc,
                             cu_compute_type,
                             CUBLAS_GEMM_DEFAULT_TENSOR_OP));
             }

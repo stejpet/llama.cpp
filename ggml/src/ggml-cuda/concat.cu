@@ -205,6 +205,95 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
+// Fast 2-stage dim==0 concat when src1 is transposed (nb11 == 4, nb10 > 4) and dst/src0 are contiguous along dim 0
+// (e.g. GDN ssm_conv prefix [3, 8192] + transposed qkv [512, 8192] -> [515, 8192]).
+static __global__ void concat_dim0_copy_prefix_u32(
+        const char * __restrict__ src0,
+              char * __restrict__ dst,
+           int64_t   ne00,
+           int64_t   ne1,
+           int64_t   ne2,
+           int64_t   ne3,
+          uint64_t   nb01,
+          uint64_t   nb02,
+          uint64_t   nb03,
+          uint64_t   nb1,
+          uint64_t   nb2,
+          uint64_t   nb3) {
+    const int64_t total_rows = ne1 * ne2 * ne3;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = total_rows * ne00;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t i0 = idx % ne00;
+    int64_t rem = idx / ne00;
+    const int64_t i1 = rem % ne1;
+    rem /= ne1;
+    const int64_t i2 = rem % ne2;
+    const int64_t i3 = rem / ne2;
+    const uint32_t v = *(const uint32_t *) (src0 + i3*nb03 + i2*nb02 + i1*nb01 + i0*4);
+    *(uint32_t *) (dst + i3*nb3 + i2*nb2 + i1*nb1 + i0*4) = v;
+}
+
+static __global__ void concat_dim0_transpose_src1_u32(
+        const char * __restrict__ src1,
+              char * __restrict__ dst,
+           int64_t   ne00,
+           int64_t   ne10,
+           int64_t   ne1,
+           int64_t   ne2,
+           int64_t   ne3,
+          uint64_t   nb10,
+          uint64_t   nb12,
+          uint64_t   nb13,
+          uint64_t   nb1,
+          uint64_t   nb2,
+          uint64_t   nb3) {
+    __shared__ uint32_t tile[32][33];
+
+    const int64_t tile_i0 = (int64_t) blockIdx.x * 32;
+    const int64_t tile_i1 = (int64_t) blockIdx.y * 32;
+    const int64_t tx      = threadIdx.x; // 0..31
+    const int64_t ty      = threadIdx.y; // 0..7
+    const int64_t n23     = ne2 * ne3;
+
+    for (int64_t iz = blockIdx.z; iz < n23; iz += gridDim.z) {
+        const int64_t i2 = iz % ne2;
+        const int64_t i3 = iz / ne2;
+        const char * s1_plane = src1 + i3*nb13 + i2*nb12;
+        char       * d_plane  = dst  + i3*nb3  + i2*nb2;
+
+        // Coalesced load from src1: tx varies i1 (stride 4B), r varies i0_s1 (stride nb10)
+        const int64_t load_i1 = tile_i1 + tx;
+        if (load_i1 < ne1) {
+#pragma unroll
+            for (int dy = 0; dy < 32; dy += 8) {
+                const int64_t r = ty + dy;
+                const int64_t load_i0 = tile_i0 + r;
+                if (load_i0 < ne10) {
+                    tile[r][tx] = *(const uint32_t *) (s1_plane + load_i0*nb10 + load_i1*4);
+                }
+            }
+        }
+        __syncthreads();
+
+        // Coalesced store to dst: tx varies i0_s1 (stride 4B), c varies i1 (stride nb1)
+        const int64_t store_i0 = tile_i0 + tx;
+        if (store_i0 < ne10) {
+#pragma unroll
+            for (int dy = 0; dy < 32; dy += 8) {
+                const int64_t c = ty + dy;
+                const int64_t store_i1 = tile_i1 + c;
+                if (store_i1 < ne1) {
+                    *(uint32_t *) (d_plane + store_i1*nb1 + (ne00 + store_i0)*4) = tile[tx][c];
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // non-contiguous kernel (slow)
 template <typename T, int dim>
 static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
@@ -286,6 +375,39 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
                     src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
                     (uint32_t) total_elems, ne0_fd, ne1_fd, ne2_fd,
                     dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
+            } else if constexpr (dim == 0 && sizeof(T) == 4) {
+                const bool transposed_src1 =
+                    src0->nb[0] == 4 && src1->nb[1] == 4 && src1->nb[0] > 4 && dst->nb[0] == 4 &&
+                    src1->ne[0] >= 32 && dst->ne[1] >= 32;
+                if (transposed_src1) {
+                    const int64_t total_prefix = src0->ne[0] * dst->ne[1] * dst->ne[2] * dst->ne[3];
+                    if (total_prefix > 0) {
+                        const int pblocks = (int) ((total_prefix + 255) / 256);
+                        concat_dim0_copy_prefix_u32<<<pblocks, 256, 0, stream>>>(
+                            (const char *) src0->data, (char *) dst->data,
+                            src0->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+                            src0->nb[1], src0->nb[2], src0->nb[3],
+                            dst->nb[1], dst->nb[2], dst->nb[3]);
+                    }
+                    const int64_t n23 = dst->ne[2] * dst->ne[3];
+                    const dim3 tgrid((src1->ne[0] + 31) / 32, (dst->ne[1] + 31) / 32, (unsigned int) std::min<int64_t>(n23, 65535));
+                    const dim3 tblk(32, 8, 1);
+                    concat_dim0_transpose_src1_u32<<<tgrid, tblk, 0, stream>>>(
+                        (const char *) src1->data, (char *) dst->data,
+                        src0->ne[0], src1->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+                        src1->nb[0], src1->nb[2], src1->nb[3],
+                        dst->nb[1], dst->nb[2], dst->nb[3]);
+                } else {
+                    dim3 grid_dim(dst->ne[1], std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
+                    concat_non_cont<T, dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+                        (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+                        src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+                        src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                        src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                        src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
+                        dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+                        dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
+                }
             } else {
                 dim3 grid_dim(dst->ne[1], std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
                 concat_non_cont<T, dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
