@@ -319,6 +319,466 @@ static void top_k_argsort_cuda(
     }
 }
 
+
+// ============================================================================
+// Fast exact wave64/warp GPU Top-K for large vocab & small k (k <= 64)
+// - k == 1: 2-kernel wave64 argmax (~8 us total)
+// - 2 <= k <= 64: 256-block max -> 256-elem bitonic threshold tau ->
+//   coalesced threshold gather (<= 512 cands) -> 512-elem bitonic sort (~20-25 us!)
+// - Exact tie-breaking: larger value wins; on ties, smaller index wins
+// - Propagates NaN (or candidate overflow > 512) to out_vals[row*k] for exact CPU fallback
+// ============================================================================
+static constexpr int TOPK_FAST_MAX_K      = 64;
+static constexpr int TOPK_ARGMAX_BLOCKS   = 64;
+static constexpr int TOPK_ARGMAX_THREADS  = 256;
+static constexpr int TOPK_BM_BLOCKS       = 256;
+static constexpr int TOPK_BM_THREADS      = 256;
+static constexpr int TOPK_GATHER_BLOCKS   = 64;
+static constexpr int TOPK_GATHER_THREADS  = 256;
+static constexpr int TOPK_MAX_CANDS       = 512;
+
+__device__ __forceinline__ bool topk_pair_better(float va, int ia, float vb, int ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+__device__ __forceinline__ void topk_warp_argmax(float & v, int & idx) {
+#pragma unroll
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+#if defined(GGML_USE_HIP)
+        float ov = __shfl_xor(v, offset, WARP_SIZE);
+        int   oi = __shfl_xor(idx, offset, WARP_SIZE);
+#else
+        float ov = __shfl_xor_sync(0xffffffff, v, offset, WARP_SIZE);
+        int   oi = __shfl_xor_sync(0xffffffff, idx, offset, WARP_SIZE);
+#endif
+        if (topk_pair_better(ov, oi, v, idx)) {
+            v   = ov;
+            idx = oi;
+        }
+    }
+}
+
+// ---------- Case 1: k == 1 (exact argmax in 2 tiny kernels) ----------
+__global__ void k_topk1_pass1(
+        const float * __restrict__ src,
+        float * __restrict__       tmp_vals,
+        int32_t * __restrict__     tmp_ids,
+        const int                  ncols) {
+    constexpr int NWARPS = TOPK_ARGMAX_THREADS / WARP_SIZE;
+    __shared__ float s_v[NWARPS];
+    __shared__ int   s_i[NWARPS];
+    __shared__ int   s_nan;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    const int bx   = blockIdx.x;
+    const int row  = blockIdx.y;
+
+    if (tid == 0) {
+        s_nan = 0;
+    }
+    __syncthreads();
+
+    const float * row_src = src + (size_t) row * ncols;
+    constexpr int STRIDE  = TOPK_ARGMAX_BLOCKS * TOPK_ARGMAX_THREADS;
+
+    float best_v = -INFINITY;
+    int   best_i = INT_MAX;
+    bool  local_nan = false;
+
+    for (int col = bx * TOPK_ARGMAX_THREADS + tid; col < ncols; col += STRIDE) {
+        float x = row_src[col];
+        if (isnan(x)) {
+            local_nan = true;
+        } else if (topk_pair_better(x, col, best_v, best_i)) {
+            best_v = x;
+            best_i = col;
+        }
+    }
+
+    if (local_nan) {
+        atomicOr(&s_nan, 1);
+    }
+
+    topk_warp_argmax(best_v, best_i);
+    if (lane == 0) {
+        s_v[warp] = best_v;
+        s_i[warp] = best_i;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float win_v = s_v[0];
+        int   win_i = s_i[0];
+#pragma unroll
+        for (int w = 1; w < NWARPS; ++w) {
+            if (topk_pair_better(s_v[w], s_i[w], win_v, win_i)) {
+                win_v = s_v[w];
+                win_i = s_i[w];
+            }
+        }
+        const int out_idx = row * TOPK_ARGMAX_BLOCKS + bx;
+        tmp_vals[out_idx] = s_nan ? NAN : win_v;
+        tmp_ids [out_idx] = win_i;
+    }
+}
+
+__global__ void k_topk1_pass2(
+        const float * __restrict__   tmp_vals,
+        const int32_t * __restrict__ tmp_ids,
+        float * __restrict__         out_vals,
+        int32_t * __restrict__       out_ids) {
+    constexpr int NWARPS = TOPK_ARGMAX_BLOCKS / WARP_SIZE;
+    __shared__ float s_v[NWARPS > 0 ? NWARPS : 1];
+    __shared__ int   s_i[NWARPS > 0 ? NWARPS : 1];
+    __shared__ int   s_nan;
+
+    const int tid  = threadIdx.x; // 64 threads = 1 wave64 on gfx900!
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    const int row  = blockIdx.y;
+
+    if (tid == 0) {
+        s_nan = 0;
+    }
+    __syncthreads();
+
+    const int p = row * TOPK_ARGMAX_BLOCKS + tid;
+    float v = tmp_vals[p];
+    int   i = tmp_ids[p];
+    if (isnan(v)) {
+        atomicOr(&s_nan, 1);
+        v = -INFINITY;
+        i = INT_MAX;
+    }
+
+    topk_warp_argmax(v, i);
+    if (NWARPS > 1) {
+        if (lane == 0) {
+            s_v[warp] = v;
+            s_i[warp] = i;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float win_v = s_v[0];
+            int   win_i = s_i[0];
+            for (int w = 1; w < NWARPS; ++w) {
+                if (topk_pair_better(s_v[w], s_i[w], win_v, win_i)) {
+                    win_v = s_v[w];
+                    win_i = s_i[w];
+                }
+            }
+            if (out_vals) {
+                out_vals[row] = s_nan ? NAN : win_v;
+            }
+            out_ids[row] = win_i;
+        }
+    } else {
+        __syncthreads();
+        if (tid == 0) {
+            if (out_vals) {
+                out_vals[row] = s_nan ? NAN : v;
+            }
+            out_ids[row] = i;
+        }
+    }
+}
+
+// ---------- Case 2: 2 <= k <= 64 (Block-Max + Threshold Gather + Bitonic Sort) ----------
+__global__ void k_topk_bm_pass1(
+        const float * __restrict__ src,
+        float * __restrict__       bmax_out,
+        const int                  ncols) {
+    constexpr int NWARPS = TOPK_BM_THREADS / WARP_SIZE;
+    __shared__ float s_v[NWARPS];
+    __shared__ int   s_nan;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    const int bx   = blockIdx.x;
+    const int row  = blockIdx.y;
+
+    if (tid == 0) {
+        s_nan = 0;
+    }
+    __syncthreads();
+
+    const float * row_src = src + (size_t) row * ncols;
+    constexpr int STRIDE  = TOPK_BM_BLOCKS * TOPK_BM_THREADS;
+
+    float best_v = -INFINITY;
+    bool  local_nan = false;
+
+    for (int col = bx * TOPK_BM_THREADS + tid; col < ncols; col += STRIDE) {
+        float x = row_src[col];
+        if (isnan(x)) {
+            local_nan = true;
+        } else if (x > best_v) {
+            best_v = x;
+        }
+    }
+
+    if (local_nan) {
+        atomicOr(&s_nan, 1);
+    }
+
+#pragma unroll
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+#if defined(GGML_USE_HIP)
+        float ov = __shfl_xor(best_v, offset, WARP_SIZE);
+#else
+        float ov = __shfl_xor_sync(0xffffffff, best_v, offset, WARP_SIZE);
+#endif
+        if (ov > best_v) {
+            best_v = ov;
+        }
+    }
+
+    if (lane == 0) {
+        s_v[warp] = best_v;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float win_v = s_v[0];
+#pragma unroll
+        for (int w = 1; w < NWARPS; ++w) {
+            if (s_v[w] > win_v) {
+                win_v = s_v[w];
+            }
+        }
+        bmax_out[row * TOPK_BM_BLOCKS + bx] = s_nan ? NAN : win_v;
+    }
+}
+
+// 1 block of 256 threads per row: bitonic-sorts the 256 block-maxes and outputs tau = sorted[k-1]
+// Propagates NAN into tau_out[row] if any block saw NaN, and zeroes cand_count[row] for Pass 2.
+__global__ void k_topk_bm_threshold(
+        const float * __restrict__ bmax_in,
+        float * __restrict__       tau_out,
+        int32_t * __restrict__     cand_count,
+        const int                  k) {
+    __shared__ float s_v[TOPK_BM_BLOCKS];
+    __shared__ int   s_nan;
+    const int tid = threadIdx.x;
+    const int row = blockIdx.y;
+
+    if (tid == 0) {
+        s_nan = 0;
+        cand_count[row] = 0;
+    }
+    __syncthreads();
+
+    float v = bmax_in[row * TOPK_BM_BLOCKS + tid];
+    if (isnan(v)) {
+        atomicOr(&s_nan, 1);
+        v = -INFINITY;
+    }
+    s_v[tid] = v;
+    __syncthreads();
+
+    // 256-element descending bitonic sort
+    for (int size = 2; size <= TOPK_BM_BLOCKS; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int partner = tid ^ stride;
+            if (partner > tid) {
+                const bool desc = ((tid & size) == 0);
+                float a = s_v[tid];
+                float b = s_v[partner];
+                if (desc ? (a < b) : (a > b)) {
+                    s_v[tid]     = b;
+                    s_v[partner] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        tau_out[row] = s_nan ? NAN : s_v[k - 1];
+    }
+}
+
+// Coalesced threshold gather: appends every (val, col) with val >= tau into cand_vals/cand_ids
+__global__ void k_topk_threshold_gather(
+        const float * __restrict__ src,
+        const float * __restrict__ tau_in,
+        float * __restrict__       cand_vals,
+        int32_t * __restrict__     cand_ids,
+        int32_t * __restrict__     cand_count,
+        const int                  ncols) {
+    const int tid    = threadIdx.x;
+    const int bx     = blockIdx.x;
+    const int row    = blockIdx.y;
+    const float tau  = tau_in[row];
+    if (isnan(tau)) {
+        return;
+    }
+
+    const float * row_src = src + (size_t) row * ncols;
+    float *       out_v   = cand_vals + (size_t) row * TOPK_MAX_CANDS;
+    int32_t *     out_i   = cand_ids  + (size_t) row * TOPK_MAX_CANDS;
+    constexpr int STRIDE  = TOPK_GATHER_BLOCKS * TOPK_GATHER_THREADS;
+
+    for (int col = bx * TOPK_GATHER_THREADS + tid; col < ncols; col += STRIDE) {
+        const float x = row_src[col];
+        if (x >= tau) {
+            const int pos = atomicAdd(&cand_count[row], 1);
+            if (pos < TOPK_MAX_CANDS) {
+                out_v[pos] = x;
+                out_i[pos] = col;
+            }
+        }
+    }
+}
+
+// 1 block of 256 threads per row: 512-element bitonic sort in LDS with exact tie-breaking
+__global__ void k_topk_finalize_bitonic512(
+        const float * __restrict__   cand_vals,
+        const int32_t * __restrict__ cand_ids,
+        const int32_t * __restrict__ cand_count,
+        const float * __restrict__   tau_in,
+        float * __restrict__         out_vals,
+        int32_t * __restrict__       out_ids,
+        const int                    k) {
+    __shared__ float   s_v[TOPK_MAX_CANDS];
+    __shared__ int32_t s_i[TOPK_MAX_CANDS];
+
+    const int tid = threadIdx.x; // 256 threads, each loads 2 elements
+    const int row = blockIdx.y;
+    const int cnt = cand_count[row];
+    const bool overflow = (cnt > TOPK_MAX_CANDS) || (cnt < k) || isnan(tau_in[row]);
+
+    if (overflow) {
+        if (tid < k) {
+            if (out_vals) {
+                out_vals[row * k + tid] = (tid == 0) ? NAN : -INFINITY;
+            }
+            out_ids[row * k + tid] = tid;
+        }
+        return;
+    }
+
+    const float *   in_v = cand_vals + (size_t) row * TOPK_MAX_CANDS;
+    const int32_t * in_i = cand_ids  + (size_t) row * TOPK_MAX_CANDS;
+
+    const int p0 = tid;
+    const int p1 = tid + 256;
+    s_v[p0] = (p0 < cnt) ? in_v[p0] : -INFINITY;
+    s_i[p0] = (p0 < cnt) ? in_i[p0] : INT_MAX;
+    s_v[p1] = (p1 < cnt) ? in_v[p1] : -INFINITY;
+    s_i[p1] = (p1 < cnt) ? in_i[p1] : INT_MAX;
+    __syncthreads();
+
+    // 512-element descending bitonic sort (2 elements/thread = 256 compare-exchanges/stage)
+    for (int size = 2; size <= TOPK_MAX_CANDS; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int half = stride;
+            const int block_id = tid / half;
+            const int in_block = tid % half;
+            const int idx0 = block_id * (half * 2) + in_block;
+            const int idx1 = idx0 + half;
+            const bool desc = ((idx0 & size) == 0);
+
+            float   v0 = s_v[idx0], v1 = s_v[idx1];
+            int32_t i0 = s_i[idx0], i1 = s_i[idx1];
+            const bool v1_better = topk_pair_better(v1, i1, v0, i0);
+            if (desc ? v1_better : !v1_better) {
+                s_v[idx0] = v1; s_i[idx0] = i1;
+                s_v[idx1] = v0; s_i[idx1] = i0;
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < k) {
+        if (out_vals) {
+            out_vals[row * k + tid] = s_v[tid];
+        }
+        out_ids[row * k + tid] = s_i[tid];
+    }
+}
+
+static bool top_k_fast_small_k_launch(
+        ggml_cuda_pool & pool,
+        const float *    src,
+        float *          out_vals_d,
+        int32_t *        out_ids_d,
+        int              ncols,
+        int              nrows,
+        int              k,
+        cudaStream_t     stream) {
+    if (ncols < 8192 || k < 1 || k > TOPK_FAST_MAX_K || nrows < 1 || nrows > 8) {
+        return false;
+    }
+
+    if (k == 1) {
+        const size_t tmp_n = (size_t) nrows * TOPK_ARGMAX_BLOCKS;
+        ggml_cuda_pool_alloc<float>   tmp_vals(pool, tmp_n);
+        ggml_cuda_pool_alloc<int32_t> tmp_ids (pool, tmp_n);
+        k_topk1_pass1<<<dim3(TOPK_ARGMAX_BLOCKS, nrows), TOPK_ARGMAX_THREADS, 0, stream>>>(
+                src, tmp_vals.get(), tmp_ids.get(), ncols);
+        k_topk1_pass2<<<dim3(1, nrows), TOPK_ARGMAX_BLOCKS, 0, stream>>>(
+                tmp_vals.get(), tmp_ids.get(), out_vals_d, out_ids_d);
+        return true;
+    }
+
+    // Only use threshold gather when out_vals_d != nullptr (host can check NAN overflow fallback)
+    if (out_vals_d == nullptr) {
+        return false;
+    }
+
+    ggml_cuda_pool_alloc<float>   bmax      (pool, (size_t) nrows * TOPK_BM_BLOCKS);
+    ggml_cuda_pool_alloc<float>   tau       (pool, (size_t) nrows);
+    ggml_cuda_pool_alloc<int32_t> cand_count(pool, (size_t) nrows);
+    ggml_cuda_pool_alloc<float>   cand_vals (pool, (size_t) nrows * TOPK_MAX_CANDS);
+    ggml_cuda_pool_alloc<int32_t> cand_ids  (pool, (size_t) nrows * TOPK_MAX_CANDS);
+
+    k_topk_bm_pass1<<<dim3(TOPK_BM_BLOCKS, nrows), TOPK_BM_THREADS, 0, stream>>>(
+            src, bmax.get(), ncols);
+    k_topk_bm_threshold<<<dim3(1, nrows), TOPK_BM_BLOCKS, 0, stream>>>(
+            bmax.get(), tau.get(), cand_count.get(), k);
+    k_topk_threshold_gather<<<dim3(TOPK_GATHER_BLOCKS, nrows), TOPK_GATHER_THREADS, 0, stream>>>(
+            src, tau.get(), cand_vals.get(), cand_ids.get(), cand_count.get(), ncols);
+    k_topk_finalize_bitonic512<<<dim3(1, nrows), 256, 0, stream>>>(
+            cand_vals.get(), cand_ids.get(), cand_count.get(), tau.get(), out_vals_d, out_ids_d, k);
+    return true;
+}
+
+bool ggml_cuda_topk_logits_async(
+        ggml_backend_cuda_context & ctx,
+        const float *               logits_d,
+        int                         ncols,
+        int                         nrows,
+        int                         k,
+        float *                     host_vals,
+        int32_t *                   host_ids) {
+    if (!logits_d || !host_vals || !host_ids) {
+        return false;
+    }
+    if (ncols < 8192 || k < 1 || k > TOPK_FAST_MAX_K || nrows < 1 || nrows > 8) {
+        return false;
+    }
+
+    ggml_cuda_set_device(ctx.device);
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool & pool = ctx.pool();
+
+    const size_t out_n = (size_t) nrows * k;
+    ggml_cuda_pool_alloc<float>   out_vals_d(pool, out_n);
+    ggml_cuda_pool_alloc<int32_t> out_ids_d (pool, out_n);
+
+    if (!top_k_fast_small_k_launch(pool, logits_d, out_vals_d.get(), out_ids_d.get(), ncols, nrows, k, stream)) {
+        return false;
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(host_vals, out_vals_d.get(), out_n * sizeof(float),   cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(host_ids,  out_ids_d.get(),  out_n * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    return true;
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -352,6 +812,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         const int ncols_pad = next_power_of_2(ncols);
         if (ncols_pad * sizeof(int) <= ggml_cuda_info().devices[device].smpb) {
             top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, false, stream);
+            return;
+        }
+    }
+
+    if (ncols >= 8192 && k >= 1 && k <= TOPK_FAST_MAX_K && nrows <= 8) {
+        if (top_k_fast_small_k_launch(pool, src0_d, nullptr, dst_d, (int) ncols, (int) nrows, (int) k, stream)) {
             return;
         }
     }

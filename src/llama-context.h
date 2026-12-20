@@ -85,6 +85,8 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    bool    get_logits_topk_ith(int32_t i, const float ** vals, const llama_token ** ids, int32_t * k);
+    void    materialize_raw_logits();
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -301,6 +303,8 @@ public:
 
 private:
     llm_graph_result * get_gf_res_prev();
+    ggml_backend_sched_t cur_sched() const { return active_sched ? active_sched : sched.get(); }
+    void decode_graph_slots_clear();
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -493,8 +497,47 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // Multi-batch decode graph cache (n_tokens = 1..4 with outputs): each slot keeps its own
+    // llm_graph_result and child scheduler sharing sched->galloc compute buffers (0 extra VRAM),
+    // eliminating CPU graph rebuilds and HIP/CUDA graph recaptures during adaptive MTP switching.
+    struct decode_slot_key {
+        llm_graph_type gtype          = LLM_GRAPH_TYPE_DEFAULT;
+        uint32_t       n_tokens       = 0;
+        uint32_t       n_outputs      = 0;
+        bool           has_embd_row   = false;
+        bool           has_embd_state = false;
+        bool operator==(const decode_slot_key & o) const {
+            return gtype == o.gtype && n_tokens == o.n_tokens && n_outputs == o.n_outputs &&
+                   has_embd_row == o.has_embd_row && has_embd_state == o.has_embd_state;
+        }
+    };
+    struct decode_graph_slot {
+        decode_slot_key        key;
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+        uint64_t               last_used = 0;
+        bool                   active    = false;
+    };
+    static constexpr uint32_t N_DECODE_GRAPH_SLOTS = 8;
+    std::array<decode_graph_slot, N_DECODE_GRAPH_SLOTS> decode_graph_slots;
+    uint64_t decode_graph_slot_clock = 0;
+    ggml_backend_sched_t active_sched = nullptr;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    // Pinned host buffer & state for GPU top-k logits prefilter (lazy full-logits fallback)
+    static constexpr int32_t LOGITS_TOPK_MAX_ROWS = 8;
+    static constexpr int32_t LOGITS_TOPK_K        = 64;
+    ggml_backend_buffer_ptr buf_logits_topk;
+    float *                 logits_topk_vals      = nullptr;
+    llama_token *           logits_topk_ids       = nullptr;
+    int32_t                 logits_topk_n_rows    = 0;
+    bool                    logits_topk_valid     = false;
+    bool                    logits_raw_valid      = true;
+    ggml_backend_t          logits_lazy_backend   = nullptr;
+    const ggml_tensor *     logits_lazy_tensor    = nullptr;
+    int64_t                 logits_lazy_n_outputs = 0;
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;

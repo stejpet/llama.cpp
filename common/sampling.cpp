@@ -342,16 +342,59 @@ struct common_sampler {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
         } else {
-            const auto * logits = llama_get_logits_ith(ctx, idx);
-            GGML_ASSERT(logits != nullptr);
-            if (allow_fast_topk && fast_topk_k > 0 && fast_topk_k < n_vocab && n_vocab >= 4096 &&
-                common_sampling_host_topk_fast_enabled() &&
-                common_sampling_prefilter_top_k(logits, n_vocab, fast_topk_k, block_max_buf, block_max_tmp, cur)) {
-                sorted = true;
-            } else {
-                cur.resize(n_vocab);
-                for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
-                    cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+            bool used_gpu_topk = false;
+            if (allow_fast_topk && fast_topk_k > 0 && fast_topk_k < n_vocab) {
+                const float *       topk_vals = nullptr;
+                const llama_token * topk_ids  = nullptr;
+                int32_t             topk_k    = 0;
+                if (llama_get_logits_topk_ith(ctx, idx, &topk_vals, &topk_ids, &topk_k) &&
+                    fast_topk_k <= topk_k && topk_vals && topk_ids && !std::isnan(topk_vals[0])) {
+                    static const bool verify_gpu_topk = (std::getenv("LLAMA_GPU_TOPK_VERIFY") != nullptr);
+                    if (verify_gpu_topk) {
+                        const auto * raw = llama_get_logits_ith(ctx, idx);
+                        std::vector<llama_token_data> ref(n_vocab);
+                        for (llama_token tid = 0; tid < n_vocab; ++tid) {
+                            ref[tid] = llama_token_data{ tid, raw[tid], 0.0f };
+                        }
+                        std::partial_sort(ref.begin(), ref.begin() + topk_k, ref.end(),
+                            [](const llama_token_data & a, const llama_token_data & b) {
+                                return (a.logit > b.logit) || (a.logit == b.logit && a.id < b.id);
+                            });
+                        int mismatches = 0;
+                        for (int32_t j = 0; j < topk_k; ++j) {
+                            if (ref[j].id != topk_ids[j] || ref[j].logit != topk_vals[j]) {
+                                mismatches++;
+                                fprintf(stderr, "[TOPK_MISMATCH] j=%d ref=(%d,%.6f) gpu=(%d,%.6f)\n",
+                                    j, ref[j].id, ref[j].logit, topk_ids[j], topk_vals[j]);
+                            }
+                        }
+                        if (mismatches == 0) {
+                            static int ok_cnt = 0;
+                            if (++ok_cnt <= 5 || ok_cnt % 50 == 0) {
+                                fprintf(stderr, "[TOPK_VERIFY_OK] step=%d all %d/64 (id,val) bit-exact!\n", ok_cnt, topk_k);
+                            }
+                        }
+                    }
+                    cur.resize(fast_topk_k);
+                    for (int32_t j = 0; j < fast_topk_k; ++j) {
+                        cur[j] = llama_token_data{ topk_ids[j], topk_vals[j], 0.0f };
+                    }
+                    sorted = true;
+                    used_gpu_topk = true;
+                }
+            }
+            if (!used_gpu_topk) {
+                const auto * logits = llama_get_logits_ith(ctx, idx);
+                GGML_ASSERT(logits != nullptr);
+                if (allow_fast_topk && fast_topk_k > 0 && fast_topk_k < n_vocab && n_vocab >= 4096 &&
+                    common_sampling_host_topk_fast_enabled() &&
+                    common_sampling_prefilter_top_k(logits, n_vocab, fast_topk_k, block_max_buf, block_max_tmp, cur)) {
+                    sorted = true;
+                } else {
+                    cur.resize(n_vocab);
+                    for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                        cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+                    }
                 }
             }
         }

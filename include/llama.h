@@ -1167,6 +1167,15 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
+    // Optional GPU-prefiltered sorted top-k logits/token-ids for the ith output token.
+    // Returns true if available (descending order, ties broken by smaller token id).
+    LLAMA_API bool llama_get_logits_topk_ith(
+            struct llama_context * ctx,
+            int32_t                i,
+            const float **         vals,
+            const llama_token **   ids,
+            int32_t *              k);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously

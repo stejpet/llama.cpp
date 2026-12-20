@@ -4514,6 +4514,21 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+static bool ggml_backend_cuda_topk_logits_async_proc(
+        ggml_backend_t        backend,
+        const ggml_tensor *   t_logits,
+        int                   nrows,
+        int                   k,
+        float *               host_vals,
+        int32_t *             host_ids) {
+    if (!backend || !t_logits || t_logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(t_logits)) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const int ncols = (int) t_logits->ne[0];
+    return ggml_cuda_topk_logits_async(*cuda_ctx, (const float *) t_logits->data, ncols, nrows, k, host_vals, host_ids);
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -4535,6 +4550,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
+    }
+    if (strcmp(name, "ggml_backend_cuda_topk_logits_async") == 0) {
+        return (void *)ggml_backend_cuda_topk_logits_async_proc;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
