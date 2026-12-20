@@ -2275,8 +2275,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 node->src[2]->ne[0] == node->ne[1] && node->src[2]->ne[1] == node->ne[2]) {
             const int total_nodes = 1 + match.node_count;
             const int output_idx  = i + total_nodes - 1;
+            // node->src[1] is quantized into a separate pool buffer before writing match.dst,
+            // node->src[2] (ids, <=256B) is copied to a tiny D2D pool buffer inside down_fused if it aliases match.dst,
+            // and node (MUL_MAT_ID output) is completely elided.
             if (ggml_node_has_n_uses(cgraph, i, 1) &&
-                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, total_nodes, &output_idx, 1, /*may_alias=*/node->src[1])) {
+                    !ggml_cuda_tensors_overlap(node->src[0], match.dst) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i + 1, match.node_count, &output_idx, 1, /*may_alias=*/node)) {
                 ggml_cuda_mul_mat_vec_q_moe_down_fused(
                     *cuda_ctx, node->src[0], node->src[1], node->src[2],
                     match.expert_scale, match.weights, match.dst);

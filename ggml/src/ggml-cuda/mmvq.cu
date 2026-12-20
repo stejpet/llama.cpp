@@ -12,6 +12,12 @@ extern bool ggml_hip_launch_q6_K_moe_gate_up_dedup(
         uint32_t ncols_x, uint32_t nrows_x, uint3 nchannels_y, uint32_t nchannels_dst, uint32_t ncols_dst,
         uint32_t stride_row_x, uint32_t stride_channel_x, uint32_t stride_channel_y, uint32_t stride_col_y,
         uint32_t stride_channel_dst, uint32_t stride_col_dst, uint32_t ids_stride, cudaStream_t stream);
+extern bool ggml_hip_launch_q6_K_moe_down_fused_k512_dedup(
+        const void * vx, const void * vy, const int32_t * ids,
+        const float * expert_scale, const float * weights, float * dst,
+        uint32_t nrows_x, uint32_t n_expert_used, uint32_t n_tokens, uint32_t nchannels_y,
+        uint32_t stride_row_x, uint32_t stride_channel_x, uint32_t stride_channel_y,
+        uint32_t stride_col_y, uint32_t ids_stride, cudaStream_t stream);
 #endif
 #include "convert.cuh"
 #include "quantize.cuh"
@@ -2358,8 +2364,27 @@ void ggml_cuda_mul_mat_vec_q_moe_down_fused(
     const int32_t * ids_d   = (const int32_t *) ids->data;
     float * dst_d           = (float *) dst->data;
 
+    // If the graph allocator placed dst overlapping the dead ids tensor (<=256B),
+    // stage ids to a tiny D2D pool buffer so down_fused can safely fuse all 40/40 layers!
+    ggml_cuda_pool_alloc<int32_t> ids_tmp(ctx.pool());
+    if (ggml_cuda_tensors_overlap(ids, dst)) {
+        const size_t ids_ne = (n_tokens > 0) ? ((size_t)(n_tokens - 1) * ids_stride + n_expert_used) : 0;
+        if (ids_ne > 0) {
+            ids_tmp.alloc(ids_ne);
+            CUDA_CHECK(cudaMemcpyAsync(ids_tmp.get(), ids_d, ids_ne * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
+            ids_d = ids_tmp.get();
+        }
+    }
+
 #if defined(GGML_USE_HIP)
     if (src0->type == GGML_TYPE_Q6_K && ncols_x == 512 && warp_size == 64) {
+        if (n_tokens >= 2 && n_tokens <= 4 &&
+                ggml_hip_launch_q6_K_moe_down_fused_k512_dedup(
+                    src0->data, src1_q8_1_d, ids_d, escale_d, weights_d, dst_d,
+                    nrows_x, n_expert_used, n_tokens, nchannels_y,
+                    stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, ids_stride, stream)) {
+            return;
+        }
         constexpr int nw_k512 = 4;
         const dim3 bdims(64, nw_k512, 1);
         const dim3 gdims((nrows_x + 2 * nw_k512 - 1) / (2 * nw_k512), n_tokens, 1);
