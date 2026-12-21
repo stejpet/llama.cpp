@@ -1474,7 +1474,7 @@ bool ggml_hip_launch_q6_K_moe_gate_up_dedup(
         return !(env != nullptr && atoi(env) == 0);
     }();
     const bool is_soa = ggml_hip_is_q6k_soa(vx_up) && ggml_hip_is_q6k_soa(vx_gate);
-    if ((!enabled && !is_soa) || ncols_dst < 1 || ncols_dst > 4) {
+    if ((!enabled && !is_soa) || ncols_dst < 1 || ncols_dst > 8) {
         return false;
     }
 
@@ -1855,7 +1855,7 @@ static __global__ void mul_mat_vec_q6_K_moe_down_fused_k512_n2_dedup_wave64(
 // Launches gdims.y = 2 parallel token-pair slices: blockIdx.y==0 -> tokens (0,1), blockIdx.y==1 -> tokens (2,3) or (2).
 // Gives 2x CU wavefront saturation (512 blocks = 2048 waves vs 256 blocks), 36 VGPR (7 waves/EU), 0 LDS, 0 spills,
 // AND full intra-slot expert deduplication (in -np 2 MTP1, tokens 0&1 belong to slot 0 and tokens 2&3 to slot 1!).
-template <int NT, int nwarps_y, int min_waves_eu, bool is_soa = false>
+template <int nwarps_y, int min_waves_eu, bool is_soa = false>
 __launch_bounds__(64 * nwarps_y, min_waves_eu)
 static __global__ void mul_mat_vec_q6_K_moe_down_fused_k512_n34_pair_dedup_wave64(
         const void * __restrict__ vx,
@@ -1866,6 +1866,7 @@ static __global__ void mul_mat_vec_q6_K_moe_down_fused_k512_n34_pair_dedup_wave6
         float * __restrict__ dst,
         const uint32_t nrows_x,
         const uint32_t n_expert_used,
+        const uint32_t n_tokens,
         const uint32_t nchannels_y,
         const uint32_t stride_row_x,
         const uint32_t stride_channel_x,
@@ -1881,7 +1882,7 @@ static __global__ void mul_mat_vec_q6_K_moe_down_fused_k512_n34_pair_dedup_wave6
     }
 
     const uint32_t t_base = blockIdx.y * 2u;
-    const bool has_second = (t_base + 1u) < (uint32_t) NT;
+    const bool has_second = (t_base + 1u) < n_tokens;
 
     const int kbx = sub_lane >> 4;
     const int kqs = 2 * (sub_lane & 15);
@@ -2009,7 +2010,7 @@ bool ggml_hip_launch_q6_K_moe_down_fused_k512_dedup(
         return !(env != nullptr && atoi(env) == 0);
     }();
     const bool is_soa = ggml_hip_is_q6k_soa(vx);
-    if ((!enabled && !is_soa) || n_tokens < 1 || n_tokens > 4 || (!is_soa && n_tokens < 2) || n_expert_used > 32 ||
+    if ((!enabled && !is_soa) || n_tokens < 1 || n_tokens > 8 || (!is_soa && n_tokens < 2) || n_expert_used > 32 ||
             (uint64_t) nrows_x * stride_row_x * sizeof(block_q6_K) >= (1ULL << 32)) {
         return false;
     }
@@ -2030,18 +2031,11 @@ bool ggml_hip_launch_q6_K_moe_down_fused_k512_dedup(
                 nrows_x, n_expert_used, nchannels_y,
                 stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, ids_stride);
         } else {
-            const dim3 gdims_p((nrows_x + 2 * nwarps_y - 1) / (2 * nwarps_y), 2, 1);
-            if (n_tokens == 3) {
-                mul_mat_vec_q6_K_moe_down_fused_k512_n34_pair_dedup_wave64<3, nwarps_y, 5, true><<<gdims_p, bdims, 0, stream>>>(
-                    vx, (const block_q8_1 *) vy, ids, expert_scale, weights, dst,
-                    nrows_x, n_expert_used, nchannels_y,
-                    stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, ids_stride);
-            } else {
-                mul_mat_vec_q6_K_moe_down_fused_k512_n34_pair_dedup_wave64<4, nwarps_y, 5, true><<<gdims_p, bdims, 0, stream>>>(
-                    vx, (const block_q8_1 *) vy, ids, expert_scale, weights, dst,
-                    nrows_x, n_expert_used, nchannels_y,
-                    stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, ids_stride);
-            }
+            const dim3 gdims_p((nrows_x + 2 * nwarps_y - 1) / (2 * nwarps_y), (n_tokens + 1u) / 2u, 1);
+            mul_mat_vec_q6_K_moe_down_fused_k512_n34_pair_dedup_wave64<nwarps_y, 5, true><<<gdims_p, bdims, 0, stream>>>(
+                vx, (const block_q8_1 *) vy, ids, expert_scale, weights, dst,
+                nrows_x, n_expert_used, n_tokens, nchannels_y,
+                stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, ids_stride);
         }
     } else {
         if (n_tokens == 2) {
@@ -2050,18 +2044,11 @@ bool ggml_hip_launch_q6_K_moe_down_fused_k512_dedup(
                 nrows_x, n_expert_used, nchannels_y,
                 stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, ids_stride);
         } else {
-            const dim3 gdims_p((nrows_x + 2 * nwarps_y - 1) / (2 * nwarps_y), 2, 1);
-            if (n_tokens == 3) {
-                mul_mat_vec_q6_K_moe_down_fused_k512_n34_pair_dedup_wave64<3, nwarps_y, 5, false><<<gdims_p, bdims, 0, stream>>>(
-                    vx, (const block_q8_1 *) vy, ids, expert_scale, weights, dst,
-                    nrows_x, n_expert_used, nchannels_y,
-                    stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, ids_stride);
-            } else {
-                mul_mat_vec_q6_K_moe_down_fused_k512_n34_pair_dedup_wave64<4, nwarps_y, 5, false><<<gdims_p, bdims, 0, stream>>>(
-                    vx, (const block_q8_1 *) vy, ids, expert_scale, weights, dst,
-                    nrows_x, n_expert_used, nchannels_y,
-                    stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, ids_stride);
-            }
+            const dim3 gdims_p((nrows_x + 2 * nwarps_y - 1) / (2 * nwarps_y), (n_tokens + 1u) / 2u, 1);
+            mul_mat_vec_q6_K_moe_down_fused_k512_n34_pair_dedup_wave64<nwarps_y, 5, false><<<gdims_p, bdims, 0, stream>>>(
+                vx, (const block_q8_1 *) vy, ids, expert_scale, weights, dst,
+                nrows_x, n_expert_used, n_tokens, nchannels_y,
+                stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, ids_stride);
         }
     }
     CUDA_CHECK(cudaGetLastError());

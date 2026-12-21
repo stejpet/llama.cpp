@@ -2249,7 +2249,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             (node->src[1]->type == GGML_TYPE_F32 || node->src[1]->type == GGML_TYPE_BF16) &&
             node->src[0]->ne[0] >= 4096 && node->src[0]->ne[1] <= 512 &&
             node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
-            node->ne[1] >= 1 && node->ne[1] <= 4 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            node->ne[1] >= 1 && node->ne[1] <= 8 && node->ne[2] == 1 && node->ne[3] == 1 &&
             ggml_cuda_info().devices[cuda_ctx->device].warp_size == 64) {
         ggml_tensor * scale_node = cgraph->nodes[i + 1];
         const float scale_bias = ggml_get_op_params_f32(scale_node, 1);
@@ -2269,7 +2269,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             (node->src[0]->type == GGML_TYPE_Q6_K || node->src[0]->type == GGML_TYPE_Q8_0) &&
             node->type == GGML_TYPE_F32 && node->ne[3] == 1 && node->ne[2] >= 1 && node->ne[2] <= MMVQ_MAX_BATCH_SIZE &&
 #if defined(GGML_USE_HIP)
-            (node->src[0]->type != GGML_TYPE_Q6_K || node->ne[2] <= 4 || !ggml_hip_is_q6k_soa(node->src[0]->data)) &&
+            (node->src[0]->type != GGML_TYPE_Q6_K || node->ne[2] <= 8 || !ggml_hip_is_q6k_soa(node->src[0]->data)) &&
 #endif
             node->src[2] != nullptr && node->src[2]->type == GGML_TYPE_I32 &&
             (node->src[1]->type == GGML_TYPE_F32 || node->src[1]->type == GGML_TYPE_BF16)) {

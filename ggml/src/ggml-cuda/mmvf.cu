@@ -794,7 +794,7 @@ void launch_mul_mat_vec_f_cuda(
 #if defined(GGML_USE_HIP)
     if constexpr ((std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>) &&
                   std::is_same_v<T_y, float> && std::is_same_v<T_dst, float> &&
-                  !is_multi_token_id && ncols_dst >= 1 && ncols_dst <= 4) {
+                  !is_multi_token_id && ncols_dst >= 1 && ncols_dst <= 8) {
         constexpr int align_elems = std::is_same_v<T, float> ? 4 : 8;
         if (warp_size == 64 && !ids && !has_fusion &&
                 nchannels_dst == 1 && nsamples_or_ntokens == 1 &&

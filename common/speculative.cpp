@@ -2378,6 +2378,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        const int n_active_draft = n_drafting;
+        static const bool sync_multi_slot = []() {
+            const char * env = std::getenv("LLAMA_SPEC_MTP_SYNC_DEPTH");
+            return !(env != nullptr && env[0] == '0');
+        }();
+
         int i = 0;
 
         while (n_drafting > 0) {
@@ -2481,6 +2487,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
 
+            if (sync_multi_slot && n_active_draft > 1 && n_drafting < n_active_draft) {
+                break;
+            }
+
             if (batch.size() == 0) {
                 break;
             }
@@ -2501,7 +2511,39 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
-            if (adaptive_depth) {
+        }
+
+        if (sync_multi_slot && n_active_draft > 1) {
+            size_t min_len = SIZE_MAX;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                const auto & dp = dparams[seq_id];
+                if (!dp.drafting) {
+                    continue;
+                }
+                min_len = std::min(min_len, dp.result->size());
+            }
+            if (min_len != SIZE_MAX) {
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    auto & dp = dparams[seq_id];
+                    if (!dp.drafting) {
+                        continue;
+                    }
+                    if (dp.result->size() > min_len) {
+                        dp.result->resize(min_len);
+                    }
+                    if (dp.result_q && dp.result_q->size() > min_len) {
+                        dp.result_q->resize(min_len);
+                    }
+                }
+            }
+        }
+
+        if (adaptive_depth) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                const auto & dp = dparams[seq_id];
+                if (!dp.drafting) {
+                    continue;
+                }
                 last_n_drafted[seq_id] = (int32_t) dp.result->size();
             }
         }
