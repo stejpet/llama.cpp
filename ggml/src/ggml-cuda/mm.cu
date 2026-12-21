@@ -8,6 +8,7 @@
 #include "fwht.cuh"
 #include "getrows.cuh"
 #include "mmq-few.cuh"
+#include "gemm-q8-vega.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 
@@ -242,6 +243,73 @@ static __global__ void reduce_splitk_out(const float * __restrict__ C_partial, d
             }
         }
     }
+}
+#endif
+
+#if defined(GGML_USE_HIP)
+static bool ggml_cuda_mul_mat_q8_0_f32_vega(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    static const bool enabled = []() {
+        const char * v = getenv("GGML_HIP_Q8_GEMM");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    if (!enabled) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (cc != GGML_CUDA_CC_VEGA) {
+        return false;
+    }
+    const int64_t K = src0->ne[0];
+    const int64_t M = src0->ne[1];
+    const int64_t N = src1->ne[1];
+    if (K <= 0 || (K & 31) != 0 || M <= 0 || N <= 16) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if ((((uintptr_t) src1->data) & 15) != 0) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const int n_kb = (int) (K >> 5);
+    const int64_t MN = M * N;
+    const int64_t red_blocks = ((MN + 3) / 4 + 255) / 256;
+
+    const int64_t tiles64 = ((M + 63) / 64) * ((N + 63) / 64);
+    if (((M <= 512 && K >= 4096) || (M <= 128 && K >= 1024)) && n_kb >= 32) {
+        constexpr int SK = 16;
+        ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+        const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
+        gemm_q8_0_f32_tn_64x64x32_vega<SK><<<grid, 256, 0, stream>>>(
+            src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+        reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
+    } else if (M <= 512 && tiles64 <= 32 && K >= 1024 && n_kb >= 16) {
+        constexpr int SK = 4;
+        ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+        const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
+        gemm_q8_0_f32_tn_64x64x32_vega<SK><<<grid, 256, 0, stream>>>(
+            src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+        reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
+    } else if (M <= 512) {
+        const dim3 grid((M + 63) / 64, (N + 63) / 64, 1);
+        gemm_q8_0_f32_tn_64x64x32_vega<1><<<grid, 256, 0, stream>>>(
+            src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+    } else if (M >= 2048 && N >= 256 && K >= 1024) {
+        const dim3 grid((M + 127) / 128, (N + 127) / 128, 1);
+        gemm_q8_0_f32_tn_128x128x32_vega<<<grid, 512, 0, stream>>>(
+            src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+    } else {
+        const dim3 grid((M + 127) / 128, (N + 63) / 64, 1);
+        gemm_q8_0_f32_tn_128x64x32_vega<<<grid, 256, 0, stream>>>(
+            src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+    }
+    return true;
 }
 #endif
 
@@ -741,6 +809,13 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             ne11 > MMVQ_MAX_BATCH_SIZE && ne11 <= 16 && ne00 >= 2048 && ne01 <= 4096 &&
             ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
             ggml_cuda_mul_mat_vec_q8_0_chunked_saddr(ctx, src0, src1, dst)) {
+        return false;
+    }
+#endif
+#if defined(GGML_USE_HIP)
+    if (!scale_fold && src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_prec_get_acc(dst) != GGML_PREC_F32 && ne11 > 16 &&
+            ggml_cuda_mul_mat_q8_0_f32_vega(ctx, src0, src1, dst)) {
         return false;
     }
 #endif
