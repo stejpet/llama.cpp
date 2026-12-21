@@ -1,5 +1,6 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-fastdiv.cuh"
 #include "unary.cuh"
 #include "fusion.cuh"
 #include "common-reduce.cuh"
@@ -51,7 +52,11 @@ static __device__ __forceinline__ float op_relu(float x) {
 }
 
 static __device__ __forceinline__ float op_sigmoid(float x) {
+#if defined(__gfx900__)
+    return __builtin_amdgcn_rcpf(1.0f + __expf(-x));
+#else
     return 1.0f / (1.0f + expf(-x));
+#endif
 }
 
 static __device__ __forceinline__ float op_hardsigmoid(float x) {
@@ -132,8 +137,31 @@ static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
     dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[i])));
 }
 
+#if defined(GGML_USE_HIP)
+template <float (*op)(float)>
+static __global__ void unary_op_kernel_f32_vec4(const float4 * __restrict__ x, float4 * __restrict__ dst, const uint32_t k4) {
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < k4; i += stride) {
+        const float4 vx = x[i];
+        dst[i] = make_float4(op(vx.x), op(vx.y), op(vx.z), op(vx.w));
+    }
+}
+#endif
+
 template <float (*op)(float), typename T>
 static void unary_cuda(const T * x, T * dst, const int k, cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    if constexpr (std::is_same_v<T, float>) {
+        if (k > 0 && (k & 3) == 0 && ((((uintptr_t) x | (uintptr_t) dst) & 15) == 0)) {
+            const uint32_t k4 = (uint32_t) (k >> 2);
+            const uint32_t bsz = (k4 <= 4096u) ? 64u : (uint32_t) CUDA_NEG_BLOCK_SIZE;
+            const uint32_t num_blocks = std::min((k4 + bsz - 1u) / bsz, 256u);
+            unary_op_kernel_f32_vec4<op><<<num_blocks, bsz, 0, stream>>>(
+                (const float4 *) x, (float4 *) dst, k4);
+            return;
+        }
+    }
+#endif
     const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_op_kernel<op, T>, launch_params, x, dst, k);
@@ -166,6 +194,33 @@ static __global__ void unary_op_kernel_strided(
     *dst_ptr = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(*src_ptr)));
 }
 
+#if defined(GGML_USE_HIP)
+template <float (*op)(float)>
+static __global__ void unary_op_kernel_strided_f32_vec4(
+        const char * __restrict__ x, char * __restrict__ dst, const uint32_t k4,
+        const uint3 ne00_4_fd, const uint3 ne01_fd, const uint3 ne02_fd,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t nb1,  const size_t nb2,  const size_t nb3) {
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < k4; idx += stride) {
+        uint32_t rem = idx;
+        uint32_t q   = fastdiv(rem, ne00_4_fd);
+        const uint32_t i0 = rem - q * ne00_4_fd.z;
+        rem = q;
+        q   = fastdiv(rem, ne01_fd);
+        const uint32_t i1 = rem - q * ne01_fd.z;
+        rem = q;
+        const uint32_t i3 = fastdiv(rem, ne02_fd);
+        const uint32_t i2 = rem - i3 * ne02_fd.z;
+
+        const size_t src_off = (size_t) i0 * 16 + (size_t) i1 * nb01 + (size_t) i2 * nb02 + (size_t) i3 * nb03;
+        const size_t dst_off = (size_t) i0 * 16 + (size_t) i1 * nb1  + (size_t) i2 * nb2  + (size_t) i3 * nb3;
+        const float4 vx = *(const float4 *) (x + src_off);
+        *(float4 *) (dst + dst_off) = make_float4(op(vx.x), op(vx.y), op(vx.z), op(vx.w));
+    }
+}
+#endif
+
 template <float (*op)(float), typename T>
 static void unary_cuda_strided(
         const T * x, T * dst, const int k,
@@ -173,6 +228,26 @@ static void unary_cuda_strided(
         const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
         const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3,
         cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    if constexpr (std::is_same_v<T, float>) {
+        if (k > 0 && nb00 == sizeof(float) && nb0 == sizeof(float) &&
+                (ne00 & 3) == 0 && (k & 3) == 0 &&
+                ((nb01 | nb02 | nb03 | nb1 | nb2 | nb3) & 15) == 0 &&
+                ((((uintptr_t) x | (uintptr_t) dst) & 15) == 0) &&
+                ne00 > 0 && ne01 > 0 && ne02 > 0) {
+            const uint32_t k4 = (uint32_t) (k >> 2);
+            const uint32_t bsz = (k4 <= 4096u) ? 64u : (uint32_t) CUDA_NEG_BLOCK_SIZE;
+            const uint32_t num_blocks = std::min((k4 + bsz - 1u) / bsz, 256u);
+            const uint3 ne00_4_fd = init_fastdiv_values((uint32_t) (ne00 >> 2));
+            const uint3 ne01_fd   = init_fastdiv_values((uint32_t) ne01);
+            const uint3 ne02_fd   = init_fastdiv_values((uint32_t) ne02);
+            unary_op_kernel_strided_f32_vec4<op><<<num_blocks, bsz, 0, stream>>>(
+                (const char *) x, (char *) dst, k4, ne00_4_fd, ne01_fd, ne02_fd,
+                nb01, nb02, nb03, nb1, nb2, nb3);
+            return;
+        }
+    }
+#endif
     const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_op_kernel_strided<op, T>, launch_params,
@@ -407,8 +482,41 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
     dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]));
 }
 
+#if defined(GGML_USE_HIP)
+template <float (*op)(float)>
+static __global__ void unary_gated_op_kernel_f32_vec4(
+        const float4 * __restrict__ x, const float4 * __restrict__ g, float4 * __restrict__ dst,
+        const uint32_t k4, const uint3 n4_fd, const int64_t o0_4, const int64_t o1_4) {
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < k4; i += stride) {
+        const uint32_t row = fastdiv(i, n4_fd);
+        const uint32_t col = i - row * n4_fd.z;
+        const int64_t j0 = (int64_t) row * o0_4 + col;
+        const int64_t j1 = (o0_4 == o1_4) ? j0 : ((int64_t) row * o1_4 + col);
+        const float4 vx = x[j0];
+        const float4 vg = g[j1];
+        dst[i] = make_float4(op(vx.x) * vg.x, op(vx.y) * vg.y, op(vx.z) * vg.z, op(vx.w) * vg.w);
+    }
+}
+#endif
+
 template <float (*op)(float), typename T>
 static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    if constexpr (std::is_same_v<T, float>) {
+        if (k > 0 && n > 0 && (k & 3) == 0 && (n & 3) == 0 && (o0 & 3) == 0 && (o1 & 3) == 0 &&
+                (k >> 2) <= std::numeric_limits<uint32_t>::max() &&
+                ((((uintptr_t) x | (uintptr_t) g | (uintptr_t) dst) & 15) == 0)) {
+            const uint32_t k4 = (uint32_t) (k >> 2);
+            const uint32_t bsz = (k4 <= 4096u) ? 64u : (uint32_t) CUDA_GLU_BLOCK_SIZE;
+            const uint32_t num_blocks = std::min((k4 + bsz - 1u) / bsz, 256u);
+            const uint3 n4_fd = init_fastdiv_values((uint32_t) (n >> 2));
+            unary_gated_op_kernel_f32_vec4<op><<<num_blocks, bsz, 0, stream>>>(
+                (const float4 *) x, (const float4 *) g, (float4 *) dst, k4, n4_fd, o0 >> 2, o1 >> 2);
+            return;
+        }
+    }
+#endif
     const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T>, launch_params, x, g, dst, k, n, o0, o1);

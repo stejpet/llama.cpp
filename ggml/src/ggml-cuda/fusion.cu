@@ -2739,6 +2739,60 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return fused_node_count - 1;
     }
 
+#if defined(GGML_USE_HIP)
+    // Fuse 2 or 3 consecutive Q8_0 MUL_MAT nodes sharing src1 (e.g. qkvz+beta_alpha, Q+K+V) -> -50..-54 launches/step!
+    if (node->op == GGML_OP_MUL_MAT && !scaled_mm && i + 1 < cgraph->n_nodes &&
+            node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
+            node->ne[0] >= 2048 && (node->ne[0] & 1) == 0 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            node->src[0]->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(node->src[0]) &&
+            node->src[0]->ne[0] >= 2048 && (node->src[0]->ne[0] % (32 * QK8_0)) == 0 &&
+            node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
+            node->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(node->src[1]) &&
+            node->src[1]->ne[1] >= 1 && node->src[1]->ne[1] <= 4 &&
+            node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1) {
+        const ggml_tensor * shared_src1 = node->src[1];
+        int n_mat = 1;
+        for (int k = 1; k < 3 && i + k < cgraph->n_nodes; ++k) {
+            ggml_tensor * nk = cgraph->nodes[i + k];
+            if (nk->op != GGML_OP_MUL_MAT || nk->src[1] != shared_src1 || ggml_get_src_scale(nk, 0) ||
+                    nk->type != GGML_TYPE_F32 || !ggml_is_contiguous(nk) ||
+                    (nk->ne[0] & 1) != 0 || nk->ne[2] != 1 || nk->ne[3] != 1 ||
+                    nk->src[0]->type != GGML_TYPE_Q8_0 || !ggml_is_contiguous(nk->src[0]) ||
+                    nk->src[0]->ne[0] != node->src[0]->ne[0] ||
+                    nk->src[0]->ne[2] != 1 || nk->src[0]->ne[3] != 1) {
+                break;
+            }
+            n_mat++;
+        }
+        if (n_mat >= 2) {
+            bool safe = true;
+            // Do not interfere if the last node is immediately consumed by GLU or SCALE
+            if (i + n_mat < cgraph->n_nodes) {
+                const ggml_op next_op = cgraph->nodes[i + n_mat]->op;
+                if (next_op == GGML_OP_GLU || next_op == GGML_OP_SCALE) {
+                    safe = false;
+                }
+            }
+            for (int a = 0; safe && a < n_mat; ++a) {
+                if (ggml_cuda_tensors_overlap(cgraph->nodes[i + a], shared_src1)) {
+                    safe = false;
+                }
+                for (int b = 0; safe && b < n_mat; ++b) {
+                    if (ggml_cuda_tensors_overlap(cgraph->nodes[i + a], cgraph->nodes[i + b]->src[0])) {
+                        safe = false;
+                    }
+                    if (a < b && ggml_cuda_tensors_overlap(cgraph->nodes[i + a], cgraph->nodes[i + b])) {
+                        safe = false;
+                    }
+                }
+            }
+            if (safe && ggml_cuda_mul_mat_vec_q8_0_multi(*cuda_ctx, n_mat, cgraph->nodes + i)) {
+                return n_mat - 1;
+            }
+        }
+    }
+#endif
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
         ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4]);
         return 4;

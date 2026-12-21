@@ -1,3 +1,5 @@
+#include <unordered_map>
+#include <mutex>
 #include "common-context.cuh"
 #include "common-reduce.cuh"
 #include "argsort.cuh"
@@ -920,23 +922,27 @@ bool ggml_cuda_topk_logits_in_graph(
         return false;
     }
 
-    static float * s_scratch[GGML_CUDA_MAX_DEVICES] = {};
-    static size_t  s_scratch_f32[GGML_CUDA_MAX_DEVICES] = {};
-    const int dev = ctx.device;
+    static std::mutex s_scratch_mtx;
+    static std::unordered_map<const ggml_backend_cuda_context *, float *> s_scratch_map;
     const size_t n_bmax    = (size_t) 8 * TOPK_BM_BLOCKS;
     const size_t n_row_pad = 64u;
     const size_t n_cands   = (size_t) 8 * TOPK_MAX_CANDS;
     const size_t need_f32  = n_bmax + n_row_pad + n_row_pad + n_cands + n_cands;
-    if (s_scratch[dev] == nullptr || s_scratch_f32[dev] < need_f32) {
-        ggml_cuda_set_device(dev);
-        CUDA_CHECK(cudaMalloc(&s_scratch[dev], need_f32 * sizeof(float)));
-        s_scratch_f32[dev] = need_f32;
+    float * base_scratch = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(s_scratch_mtx);
+        auto & ptr = s_scratch_map[&ctx];
+        if (ptr == nullptr) {
+            ggml_cuda_set_device(ctx.device);
+            CUDA_CHECK(cudaMalloc(&ptr, need_f32 * sizeof(float)));
+        }
+        base_scratch = ptr;
     }
 
     const size_t r_bmax = (size_t) nrows * TOPK_BM_BLOCKS;
     const size_t r_pad  = ((size_t) nrows + 63u) & ~size_t(63u);
     const size_t r_cand = (size_t) nrows * TOPK_MAX_CANDS;
-    float *   bmax       = s_scratch[dev];
+    float *   bmax       = base_scratch;
     float *   tau        = bmax + r_bmax;
     int32_t * cand_count = (int32_t *) (tau + r_pad);
     float *   cand_vals  = (float *)   (cand_count + r_pad);

@@ -335,10 +335,47 @@ static bin_bcast_config get_bin_bcast_config(const ggml_tensor * src0, const ggm
     }
 }
 
+#if defined(GGML_USE_HIP)
+template <float (*bin_op)(const float, const float)>
+static __global__ void k_bin_cont_f32_vec4(
+        const float4 * __restrict__ src0,
+        const float4 * __restrict__ src1,
+              float4 * __restrict__ dst,
+        const uint32_t n4) {
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) {
+        const float4 a = src0[i];
+        const float4 b = src1[i];
+        dst[i] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
+    }
+}
+#endif
+
 template <float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t, size_t... I>
 static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                                   const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
                                   cudaStream_t stream, std::index_sequence<I...>) {
+#if defined(GGML_USE_HIP)
+    if constexpr (sizeof...(I) == 0 &&
+                  std::is_same_v<src0_t, float> &&
+                  std::is_same_v<src1_t, float> &&
+                  std::is_same_v<dst_t,  float>) {
+        if (src0_dd != nullptr && src1_dd != nullptr &&
+                ggml_are_same_shape(src0, src1) && ggml_are_same_shape(src0, dst) &&
+                ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+            const int64_t n = ggml_nelements(dst);
+            if (n > 0 && (n & 3) == 0 && (n >> 2) <= std::numeric_limits<uint32_t>::max() &&
+                    ((((uintptr_t) src0_dd | (uintptr_t) src1_dd | (uintptr_t) dst_dd) & 15) == 0)) {
+                const uint32_t n4 = (uint32_t) (n >> 2);
+                const uint32_t bsz = (n4 <= 4096u) ? 64u : 256u;
+                const uint32_t num_blocks = std::min((n4 + bsz - 1u) / bsz, 256u);
+                k_bin_cont_f32_vec4<bin_op><<<num_blocks, bsz, 0, stream>>>(
+                    (const float4 *) src0_dd, (const float4 *) src1_dd, (float4 *) dst_dd, n4);
+                return;
+            }
+        }
+    }
+#endif
     constexpr int block_size = bin_bcast_config::block_size;
     const bin_bcast_config cfg = get_bin_bcast_config(src0, src1, dst, sizeof(src0_t), sizeof(src1_t), sizeof(dst_t));
 

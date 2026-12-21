@@ -331,11 +331,19 @@ static __global__ void dsv4_hc_pre_gated_f32_decode(
         if (hc == 4) {
 #pragma unroll
             for (int ih = 0; ih < 4; ++ih) {
+                #if defined(__gfx900__)
+                val += xp[ih * sx1] * __builtin_amdgcn_rcpf(1.0f + __expf(-wp[ih * sw1]));
+#else
                 val += xp[ih * sx1] / (1.0f + __expf(-wp[ih * sw1]));
+#endif
             }
         } else {
             for (int64_t ih = 0; ih < hc; ++ih) {
+                #if defined(__gfx900__)
+                val += xp[ih * sx1] * __builtin_amdgcn_rcpf(1.0f + __expf(-wp[ih * sw1]));
+#else
                 val += xp[ih * sx1] / (1.0f + __expf(-wp[ih * sw1]));
+#endif
             }
         }
         val *= scale;
@@ -368,7 +376,8 @@ static __global__ void dsv4_hc_pre_gated_f32_decode(
     }
 }
 
-static __global__ void dsv4_hc_post_gated_nocomb_f32_vec4_decode(
+template <bool gated>
+static __global__ void dsv4_hc_post_nocomb_f32_vec4_decode(
         const float * __restrict__ x,
         const float * __restrict__ residual,
         const float * __restrict__ post,
@@ -389,7 +398,15 @@ static __global__ void dsv4_hc_post_gated_nocomb_f32_vec4_decode(
     if (i4 >= n_embd4) {
         return;
     }
-    const float p = gate_scale_out / (1.0f + __expf(-(gate_scale_in * post[idst * sp0 + it * sp1])));
+    const float p_raw = post[idst * sp0 + it * sp1];
+    float p = p_raw;
+    if constexpr (gated) {
+#if defined(__gfx900__)
+        p = gate_scale_out * __builtin_amdgcn_rcpf(1.0f + __expf(-(gate_scale_in * p_raw)));
+#else
+        p = gate_scale_out / (1.0f + __expf(-(gate_scale_in * p_raw)));
+#endif
+    }
     const float4 xv = reinterpret_cast<const float4 *>(x)[it * sx1_4 + i4];
     const float4 rv = reinterpret_cast<const float4 *>(residual)[it * sr2_4 + idst * sr1_4 + i4];
     reinterpret_cast<float4 *>(dst)[it * sd2_4 + idst * sd1_4 + i4] = make_float4(
@@ -404,6 +421,7 @@ static __global__ void dsv4_hc_pre_gated_f32_vec4(
         block_q8_1 * __restrict__ q8_dst,
         int64_t n_embd4,
         int64_t hc,
+        int64_t n_tokens,
         int64_t sx1_4,
         int64_t sx2_4,
         int64_t sw1_4,
@@ -412,31 +430,38 @@ static __global__ void dsv4_hc_pre_gated_f32_vec4(
         int64_t q8_stride_row,
         float   scale) {
     const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t it = blockIdx.y;
     const bool valid = i4 < n_embd4;
+    for (int64_t it = blockIdx.y; it < n_tokens; it += gridDim.y) {
 
     float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (valid) {
         const float4 * x4 = reinterpret_cast<const float4 *>(x) + it * sx2_4 + i4;
         const float4 * w4 = reinterpret_cast<const float4 *>(weights) + it * sw2_4 + i4;
+        auto sig_mul = [](float a, float w) -> float {
+#if defined(__gfx900__)
+            return a * __builtin_amdgcn_rcpf(1.0f + __expf(-w));
+#else
+            return a / (1.0f + expf(-w));
+#endif
+        };
         if (hc == 4) {
 #pragma unroll
             for (int ih = 0; ih < 4; ++ih) {
                 const float4 xv = x4[ih * sx1_4];
                 const float4 wv = w4[ih * sw1_4];
-                v.x += xv.x / (1.0f + expf(-wv.x));
-                v.y += xv.y / (1.0f + expf(-wv.y));
-                v.z += xv.z / (1.0f + expf(-wv.z));
-                v.w += xv.w / (1.0f + expf(-wv.w));
+                v.x += sig_mul(xv.x, wv.x);
+                v.y += sig_mul(xv.y, wv.y);
+                v.z += sig_mul(xv.z, wv.z);
+                v.w += sig_mul(xv.w, wv.w);
             }
         } else {
             for (int64_t ih = 0; ih < hc; ++ih) {
                 const float4 xv = x4[ih * sx1_4];
                 const float4 wv = w4[ih * sw1_4];
-                v.x += xv.x / (1.0f + expf(-wv.x));
-                v.y += xv.y / (1.0f + expf(-wv.y));
-                v.z += xv.z / (1.0f + expf(-wv.z));
-                v.w += xv.w / (1.0f + expf(-wv.w));
+                v.x += sig_mul(xv.x, wv.x);
+                v.y += sig_mul(xv.y, wv.y);
+                v.z += sig_mul(xv.z, wv.z);
+                v.w += sig_mul(xv.w, wv.w);
             }
         }
         v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
@@ -474,15 +499,18 @@ static __global__ void dsv4_hc_pre_gated_f32_vec4(
             }
         }
     }
+    }
 }
 
-static __global__ void dsv4_hc_post_gated_nocomb_f32_vec4(
+template <bool gated>
+static __global__ void dsv4_hc_post_nocomb_f32_vec4(
         const float * __restrict__ x,
         const float * __restrict__ residual,
         const float * __restrict__ post,
         float * __restrict__ dst,
         int64_t n_embd4,
         int64_t hc,
+        int64_t n_tokens,
         int64_t sx1_4,
         int64_t sr1_4,
         int64_t sr2_4,
@@ -493,29 +521,43 @@ static __global__ void dsv4_hc_post_gated_nocomb_f32_vec4(
         float gate_scale_in,
         float gate_scale_out) {
     const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t it = blockIdx.y;
     if (i4 >= n_embd4) {
         return;
     }
 
-    const float4 xv = reinterpret_cast<const float4 *>(x)[it * sx1_4 + i4];
-    const float4 * r4 = reinterpret_cast<const float4 *>(residual) + it * sr2_4 + i4;
-    float4 * d4 = reinterpret_cast<float4 *>(dst) + it * sd2_4 + i4;
-
-    if (hc == 4) {
-#pragma unroll
-        for (int idst = 0; idst < 4; ++idst) {
-            const float p = gate_scale_out / (1.0f + expf(-(gate_scale_in * post[idst * sp0 + it * sp1])));
-            const float4 rv = r4[idst * sr1_4];
-            d4[idst * sd1_4] = make_float4(
-                xv.x * p + rv.x, xv.y * p + rv.y, xv.z * p + rv.z, xv.w * p + rv.w);
+    auto get_p = [&](int64_t idst, int64_t it) -> float {
+        const float pr = post[idst * sp0 + it * sp1];
+        if constexpr (gated) {
+#if defined(__gfx900__)
+            return gate_scale_out * __builtin_amdgcn_rcpf(1.0f + __expf(-(gate_scale_in * pr)));
+#else
+            return gate_scale_out / (1.0f + expf(-(gate_scale_in * pr)));
+#endif
+        } else {
+            return pr;
         }
-    } else {
-        for (int64_t idst = 0; idst < hc; ++idst) {
-            const float p = gate_scale_out / (1.0f + expf(-(gate_scale_in * post[idst * sp0 + it * sp1])));
-            const float4 rv = r4[idst * sr1_4];
-            d4[idst * sd1_4] = make_float4(
-                xv.x * p + rv.x, xv.y * p + rv.y, xv.z * p + rv.z, xv.w * p + rv.w);
+    };
+
+    for (int64_t it = blockIdx.y; it < n_tokens; it += gridDim.y) {
+        const float4 xv = reinterpret_cast<const float4 *>(x)[it * sx1_4 + i4];
+        const float4 * r4 = reinterpret_cast<const float4 *>(residual) + it * sr2_4 + i4;
+        float4 * d4 = reinterpret_cast<float4 *>(dst) + it * sd2_4 + i4;
+
+        if (hc == 4) {
+#pragma unroll
+            for (int idst = 0; idst < 4; ++idst) {
+                const float p = get_p(idst, it);
+                const float4 rv = r4[idst * sr1_4];
+                d4[idst * sd1_4] = make_float4(
+                    xv.x * p + rv.x, xv.y * p + rv.y, xv.z * p + rv.z, xv.w * p + rv.w);
+            }
+        } else {
+            for (int64_t idst = 0; idst < hc; ++idst) {
+                const float p = get_p(idst, it);
+                const float4 rv = r4[idst * sr1_4];
+                d4[idst * sd1_4] = make_float4(
+                    xv.x * p + rv.x, xv.y * p + rv.y, xv.z * p + rv.z, xv.w * p + rv.w);
+            }
         }
     }
 }
@@ -584,12 +626,20 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             }
             const int64_t n_embd4 = n_embd / 4;
             const int block_size = 256;
+            const int64_t gx = (n_embd4 + block_size - 1) / block_size;
+            int64_t gy = n_tokens;
+#if defined(GGML_USE_HIP)
+            const int64_t max_gy = std::max<int64_t>(1, 256 / gx);
+            if (gy > max_gy) {
+                gy = max_gy;
+            }
+#endif
             const dim3 bdims(block_size, 1, 1);
-            const dim3 gdims((n_embd4 + block_size - 1) / block_size, n_tokens, 1);
+            const dim3 gdims(gx, gy, 1);
             dsv4_hc_pre_gated_f32_vec4<false><<<gdims, bdims, 0, ctx.stream()>>>(
                 (const float *) x->data, (const float *) weights->data, (float *) dst->data,
                 nullptr,
-                n_embd4, hc,
+                n_embd4, hc, n_tokens,
                 nbx1 / 16, nbx2 / 16, nbw1 / 16, nbw2 / 16, nbd1 / 16,
                 0, scale);
             CUDA_CHECK(cudaGetLastError());
@@ -665,7 +715,7 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int64_t hc       = residual->ne[1];
 
     if constexpr (std::is_same_v<T, float>) {
-        if (comb == nullptr && gated && (n_embd % 4) == 0 &&
+        if (comb == nullptr && (n_embd % 4) == 0 &&
                 nbx0 == sizeof(float) && (nbx1 % 16) == 0 &&
                 nbr0 == sizeof(float) && (nbr1 % 16) == 0 && (nbr2 % 16) == 0 &&
                 nbd0 == sizeof(float) && (nbd1 % 16) == 0 && (nbd2 % 16) == 0 &&
@@ -676,24 +726,40 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 const int block_size = 64;
                 const dim3 bdims(block_size, 1, 1);
                 const dim3 gdims((n_embd4 + block_size - 1) / block_size, hc, n_tokens);
-                dsv4_hc_post_gated_nocomb_f32_vec4_decode<<<gdims, bdims, 0, ctx.stream()>>>(
-                    (const float *) x->data, (const float *) residual->data, (const float *) post->data, (float *) dst->data,
-                    n_embd4,
-                    nbx1 / 16, nbr1 / 16, nbr2 / 16,
-                    nbp0 / sizeof(float), nbp1 / sizeof(float),
-                    nbd1 / 16, nbd2 / 16,
-                    gate_in, gate_out);
+                if (gated) {
+                    dsv4_hc_post_nocomb_f32_vec4_decode<true><<<gdims, bdims, 0, ctx.stream()>>>(
+                        (const float *) x->data, (const float *) residual->data, (const float *) post->data, (float *) dst->data,
+                        n_embd4, nbx1 / 16, nbr1 / 16, nbr2 / 16, nbp0 / sizeof(float), nbp1 / sizeof(float),
+                        nbd1 / 16, nbd2 / 16, gate_in, gate_out);
+                } else {
+                    dsv4_hc_post_nocomb_f32_vec4_decode<false><<<gdims, bdims, 0, ctx.stream()>>>(
+                        (const float *) x->data, (const float *) residual->data, (const float *) post->data, (float *) dst->data,
+                        n_embd4, nbx1 / 16, nbr1 / 16, nbr2 / 16, nbp0 / sizeof(float), nbp1 / sizeof(float),
+                        nbd1 / 16, nbd2 / 16, gate_in, gate_out);
+                }
             } else {
                 const int block_size = 256;
+                const int64_t gx = (n_embd4 + block_size - 1) / block_size;
+                int64_t gy = n_tokens;
+#if defined(GGML_USE_HIP)
+                const int64_t max_gy = std::max<int64_t>(1, 256 / gx);
+                if (gy > max_gy) {
+                    gy = max_gy;
+                }
+#endif
                 const dim3 bdims(block_size, 1, 1);
-                const dim3 gdims((n_embd4 + block_size - 1) / block_size, n_tokens, 1);
-                dsv4_hc_post_gated_nocomb_f32_vec4<<<gdims, bdims, 0, ctx.stream()>>>(
-                    (const float *) x->data, (const float *) residual->data, (const float *) post->data, (float *) dst->data,
-                    n_embd4, hc,
-                    nbx1 / 16, nbr1 / 16, nbr2 / 16,
-                    nbp0 / sizeof(float), nbp1 / sizeof(float),
-                    nbd1 / 16, nbd2 / 16,
-                    gate_in, gate_out);
+                const dim3 gdims(gx, gy, 1);
+                if (gated) {
+                    dsv4_hc_post_nocomb_f32_vec4<true><<<gdims, bdims, 0, ctx.stream()>>>(
+                        (const float *) x->data, (const float *) residual->data, (const float *) post->data, (float *) dst->data,
+                        n_embd4, hc, n_tokens, nbx1 / 16, nbr1 / 16, nbr2 / 16, nbp0 / sizeof(float), nbp1 / sizeof(float),
+                        nbd1 / 16, nbd2 / 16, gate_in, gate_out);
+                } else {
+                    dsv4_hc_post_nocomb_f32_vec4<false><<<gdims, bdims, 0, ctx.stream()>>>(
+                        (const float *) x->data, (const float *) residual->data, (const float *) post->data, (float *) dst->data,
+                        n_embd4, hc, n_tokens, nbx1 / 16, nbr1 / 16, nbr2 / 16, nbp0 / sizeof(float), nbp1 / sizeof(float),
+                        nbd1 / 16, nbd2 / 16, gate_in, gate_out);
+                }
             }
             CUDA_CHECK(cudaGetLastError());
             return;

@@ -1228,6 +1228,13 @@ void llama_context::synchronize() {
         if (!waited || decode_pending_host_d2h) {
             ggml_backend_sched_synchronize(cur_sched());
         }
+        if (waited && ev_h_nextn_written_recorded && logits_topk_in_graph_backend == h_nextn_backend) {
+            static const bool coh_nextn_skip = []() {
+                const char * e = std::getenv("LLAMA_MTP_COH_NEXTN_SKIP_SYNC");
+                return !(e && e[0] == '0' && e[1] == '\0');
+            }();
+            h_nextn_written_coh_ready = coh_nextn_skip;
+        }
         decode_pending_host_d2h = false;
     } else {
         logits_topk_in_graph_pending = false;
@@ -2000,7 +2007,9 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) 
         return false;
     }
     if (ev_h_nextn_written_recorded) {
-        ggml_backend_event_synchronize(ev_h_nextn_written.get());
+        if (!h_nextn_written_coh_ready) {
+            ggml_backend_event_synchronize(ev_h_nextn_written.get());
+        }
     } else {
         synchronize();
     }
@@ -2351,7 +2360,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const int64_t n_vocab_pre = model.vocab.n_tokens();
         if (gpu_topk_enabled &&
             decode_allow_topk_in_graph &&
-            gtype == LLM_GRAPH_TYPE_DECODER &&
+            (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER || gtype == LLM_GRAPH_TYPE_DECODER_MTP) &&
             !cparams.embeddings &&
             ubatch.n_tokens >= 1 && ubatch.n_tokens <= 4 &&
             n_outputs >= 1 && n_outputs <= LOGITS_TOPK_MAX_ROWS &&
@@ -2867,11 +2876,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
         if (state_src->ev_h_nextn_written_recorded) {
-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            if (!state_src->h_nextn_written_coh_ready) {
+                ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            }
         } else {
             state_src->synchronize();
         }
     }
+    h_nextn_written_coh_ready = false;
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());

@@ -610,33 +610,30 @@ template <typename T> struct alignas(sizeof(T)*4) cvt_vec4 { T v[4]; };
 template <typename src_t, typename dst_t>
 static __global__ void convert_unary_cont_vec4(
         const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t k4) {
-    const int64_t i = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
-
-    if (i >= k4) {
-        return;
-    }
-
-    const cvt_vec4<src_t> xv = ((const cvt_vec4<src_t> *) vx)[i];
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x; i < k4; i += stride) {
+        const cvt_vec4<src_t> xv = ((const cvt_vec4<src_t> *) vx)[i];
 
 #if defined(__gfx900__)
-    if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, half>) {
-        const auto h01 = __builtin_amdgcn_cvt_pkrtz(xv.v[0], xv.v[1]);
-        const auto h23 = __builtin_amdgcn_cvt_pkrtz(xv.v[2], xv.v[3]);
-        uint2 out2;
-        memcpy(&out2.x, &h01, 4);
-        memcpy(&out2.y, &h23, 4);
-        reinterpret_cast<uint2 *>(y)[i] = out2;
-        return;
-    }
+        if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, half>) {
+            const auto h01 = __builtin_amdgcn_cvt_pkrtz(xv.v[0], xv.v[1]);
+            const auto h23 = __builtin_amdgcn_cvt_pkrtz(xv.v[2], xv.v[3]);
+            uint2 out2;
+            memcpy(&out2.x, &h01, 4);
+            memcpy(&out2.y, &h23, 4);
+            reinterpret_cast<uint2 *>(y)[i] = out2;
+            continue;
+        }
 #endif
 
-    cvt_vec4<dst_t> yv;
+        cvt_vec4<dst_t> yv;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        yv.v[j] = ggml_cuda_cast<dst_t>(xv.v[j]);
-    }
+        for (int j = 0; j < 4; ++j) {
+            yv.v[j] = ggml_cuda_cast<dst_t>(xv.v[j]);
+        }
 
-    ((cvt_vec4<dst_t> *) y)[i] = yv;
+        ((cvt_vec4<dst_t> *) y)[i] = yv;
+    }
 }
 
 template <typename src_t, typename dst_t>
@@ -656,7 +653,12 @@ static void convert_unary_cont_cuda(const void * vx, dst_t * y, const int64_t k,
         (uintptr_t) vx % alignof(cvt_vec4<src_t>) == 0 &&
         (uintptr_t) y  % alignof(cvt_vec4<dst_t>) == 0) {
         const int64_t k4 = k/4;
-        const int64_t num_blocks = (k4 + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE;
+        int64_t num_blocks = (k4 + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE;
+#if defined(GGML_USE_HIP)
+        if (num_blocks > 256) {
+            num_blocks = 256;
+        }
+#endif
         convert_unary_cont_vec4<src_t, dst_t><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(vx, y, k4);
         return;
     }

@@ -3615,7 +3615,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     ggml_hip_topk_arm_state & tarm = tit->second;
                     if (ggml_cuda_topk_logits_in_graph(*cuda_ctx, tarm.logits_d, tarm.ncols, tarm.nrows, tarm.k,
                                                        tarm.coh_vals, tarm.coh_ids, tarm.coh_flag)) {
-                        tarm.fired = true;
+                        tarm.fired  = true;
+                        tarm.active = false;
                         tarm.expected_seq += (uint32_t) tarm.nrows;
                     }
                 }
@@ -3652,7 +3653,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         {
             auto tit = g_hip_topk_arms.find(cuda_ctx);
             if (tit != g_hip_topk_arms.end() && tit->second.active && ggml_hip_topk_cgraph_produces(cgraph, tit->second.logits_d)) {
-                tit->second.fired = true;
+                tit->second.fired  = true;
+                tit->second.active = false;
                 tit->second.expected_seq += (uint32_t) tit->second.nrows;
             }
         }

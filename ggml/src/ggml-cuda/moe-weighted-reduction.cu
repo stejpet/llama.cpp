@@ -36,14 +36,15 @@ static __global__ void moe_weighted_reduction_f32_vec4(
         const float *  __restrict__ weights,
         float4 *       __restrict__ dst,
         const int64_t               n_embd4,
+        const int64_t               n_tokens,
         const int                   n_expert_used) {
-    const int64_t token = blockIdx.x;
     const int64_t col4  = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (col4 >= n_embd4) {
         return;
     }
 
     const int n_exp = (N_EXP_STATIC > 0) ? N_EXP_STATIC : n_expert_used;
+    for (int64_t token = blockIdx.x; token < n_tokens; token += gridDim.x) {
     const uint64_t first_row = (uint64_t) token * n_exp;
     const float4 * exp_base  = experts + first_row * (uint64_t) n_embd4 + col4;
 
@@ -80,6 +81,7 @@ static __global__ void moe_weighted_reduction_f32_vec4(
         }
         dst[token * n_embd4 + col4] = acc;
     }
+    }
 }
 
 template <typename T>
@@ -95,13 +97,21 @@ static void launch_moe_weighted_reduction(const T *     experts,
     if constexpr (std::is_same<T, float>::value) {
         if ((n_embd & 3) == 0 && ((uintptr_t) experts & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
             const int64_t n_embd4 = n_embd >> 2;
-            const dim3 blocks(n_tokens, (n_embd4 + threads - 1) / threads, 1);
+            const int64_t by = (n_embd4 + threads - 1) / threads;
+            int64_t bx = n_tokens;
+#if defined(GGML_USE_HIP)
+            const int64_t max_bx = std::max<int64_t>(1, 256 / by);
+            if (bx > max_bx) {
+                bx = max_bx;
+            }
+#endif
+            const dim3 blocks(bx, by, 1);
             if (n_expert_used == 8) {
                 moe_weighted_reduction_f32_vec4<8><<<blocks, threads, 0, stream>>>(
-                    (const float4 *) experts, expert_scale, weights, (float4 *) dst, n_embd4, 8);
+                    (const float4 *) experts, expert_scale, weights, (float4 *) dst, n_embd4, n_tokens, 8);
             } else {
                 moe_weighted_reduction_f32_vec4<0><<<blocks, threads, 0, stream>>>(
-                    (const float4 *) experts, expert_scale, weights, (float4 *) dst, n_embd4, n_expert_used);
+                    (const float4 *) experts, expert_scale, weights, (float4 *) dst, n_embd4, n_tokens, n_expert_used);
             }
             return;
         }

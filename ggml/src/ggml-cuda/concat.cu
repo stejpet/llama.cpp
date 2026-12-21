@@ -294,6 +294,71 @@ static __global__ void concat_dim0_transpose_src1_u32(
     }
 }
 
+#if defined(GGML_USE_HIP)
+static __global__ void concat_dim0_transpose_src1_u32_flat(
+        const char * __restrict__ src1,
+              char * __restrict__ dst,
+           int64_t   ne00,
+           int64_t   ne10,
+           int64_t   ne1,
+          uint3      gx_fd,
+          uint3      gy_fd,
+          uint3      ne2_fd,
+          uint32_t   total_tiles,
+          uint64_t   nb10,
+          uint64_t   nb12,
+          uint64_t   nb13,
+          uint64_t   nb1,
+          uint64_t   nb2,
+          uint64_t   nb3) {
+    __shared__ uint32_t tile[32][33];
+
+    const int64_t tx = threadIdx.x; // 0..31
+    const int64_t ty = threadIdx.y; // 0..7
+
+    for (uint32_t tidx = blockIdx.x; tidx < total_tiles; tidx += gridDim.x) {
+        const uint32_t q1 = fastdiv(tidx, gx_fd);
+        const uint32_t bx = tidx - q1 * gx_fd.z;
+        const uint32_t iz = fastdiv(q1, gy_fd);
+        const uint32_t by = q1 - iz * gy_fd.z;
+        const uint32_t i3 = fastdiv(iz, ne2_fd);
+        const uint32_t i2 = iz - i3 * ne2_fd.z;
+
+        const int64_t tile_i0 = (int64_t) bx * 32;
+        const int64_t tile_i1 = (int64_t) by * 32;
+
+        const char * s1_plane = src1 + (uint64_t) i3 * nb13 + (uint64_t) i2 * nb12;
+        char       * d_plane  = dst  + (uint64_t) i3 * nb3  + (uint64_t) i2 * nb2;
+
+        const int64_t load_i1 = tile_i1 + tx;
+        if (load_i1 < ne1) {
+#pragma unroll
+            for (int dy = 0; dy < 32; dy += 8) {
+                const int64_t r = ty + dy;
+                const int64_t load_i0 = tile_i0 + r;
+                if (load_i0 < ne10) {
+                    tile[r][tx] = *(const uint32_t *) (s1_plane + (uint64_t) load_i0 * nb10 + (uint64_t) load_i1 * 4);
+                }
+            }
+        }
+        __syncthreads();
+
+        const int64_t store_i0 = tile_i0 + tx;
+        if (store_i0 < ne10) {
+#pragma unroll
+            for (int dy = 0; dy < 32; dy += 8) {
+                const int64_t c = ty + dy;
+                const int64_t store_i1 = tile_i1 + c;
+                if (store_i1 < ne1) {
+                    *(uint32_t *) (d_plane + (uint64_t) store_i1 * nb1 + (uint64_t) (ne00 + store_i0) * 4) = tile[tx][c];
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+#endif
+
 // non-contiguous kernel (slow)
 template <typename T, int dim>
 static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
@@ -390,13 +455,32 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
                             dst->nb[1], dst->nb[2], dst->nb[3]);
                     }
                     const int64_t n23 = dst->ne[2] * dst->ne[3];
-                    const dim3 tgrid((src1->ne[0] + 31) / 32, (dst->ne[1] + 31) / 32, (unsigned int) std::min<int64_t>(n23, 65535));
+                    const int64_t gx = (src1->ne[0] + 31) / 32;
+                    const int64_t gy = (dst->ne[1] + 31) / 32;
                     const dim3 tblk(32, 8, 1);
-                    concat_dim0_transpose_src1_u32<<<tgrid, tblk, 0, stream>>>(
-                        (const char *) src1->data, (char *) dst->data,
-                        src0->ne[0], src1->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
-                        src1->nb[0], src1->nb[2], src1->nb[3],
-                        dst->nb[1], dst->nb[2], dst->nb[3]);
+#if defined(GGML_USE_HIP)
+                    const int64_t total_tiles = gx * gy * n23;
+                    if (total_tiles > 0 && total_tiles <= std::numeric_limits<uint32_t>::max()) {
+                        const uint32_t num_blocks = std::min((uint32_t) total_tiles, 256u);
+                        const uint3 gx_fd  = init_fastdiv_values((uint32_t) gx);
+                        const uint3 gy_fd  = init_fastdiv_values((uint32_t) gy);
+                        const uint3 ne2_fd = init_fastdiv_values((uint32_t) dst->ne[2]);
+                        concat_dim0_transpose_src1_u32_flat<<<num_blocks, tblk, 0, stream>>>(
+                            (const char *) src1->data, (char *) dst->data,
+                            src0->ne[0], src1->ne[0], dst->ne[1],
+                            gx_fd, gy_fd, ne2_fd, (uint32_t) total_tiles,
+                            src1->nb[0], src1->nb[2], src1->nb[3],
+                            dst->nb[1], dst->nb[2], dst->nb[3]);
+                    } else
+#endif
+                    {
+                        const dim3 tgrid((unsigned int) gx, (unsigned int) gy, (unsigned int) std::min<int64_t>(n23, 65535));
+                        concat_dim0_transpose_src1_u32<<<tgrid, tblk, 0, stream>>>(
+                            (const char *) src1->data, (char *) dst->data,
+                            src0->ne[0], src1->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+                            src1->nb[0], src1->nb[2], src1->nb[3],
+                            dst->nb[1], dst->nb[2], dst->nb[3]);
+                    }
                 } else {
                     dim3 grid_dim(dst->ne[1], std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
                     concat_non_cont<T, dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(

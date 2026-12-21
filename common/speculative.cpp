@@ -2066,9 +2066,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
         }
 
-        // offload draft sampling to the backend
+        // offload draft sampling to the backend (skip on gfx900 when fast in-graph GPU Top-64 is active,
+        // avoiding the 12-kernel radix top_k + 3x D2H + post-graph sync stall on ctx_dft)
         backend_chains.assign(n_seq, nullptr);
-        if (this->params.backend_sampling) {
+        const bool use_dft_in_graph_topk = []() {
+            const char * e1 = std::getenv("LLAMA_GPU_TOPK_LOGITS");
+            const char * e2 = std::getenv("LLAMA_GPU_TOPK_IN_GRAPH");
+            const char * e3 = std::getenv("LLAMA_MTP_DFT_TOPK_IN_GRAPH");
+            if (e1 && e1[0] == '0' && e1[1] == '\0') return false;
+            if (e2 && e2[0] == '0' && e2[1] == '\0') return false;
+            if (e3 && e3[0] == '0' && e3[1] == '\0') return false;
+            return true;
+        }();
+        if (this->params.backend_sampling && !use_dft_in_graph_topk) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
                 llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
@@ -2086,7 +2096,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
-        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+        // Only need ctx_dft's h_nextn D2H when chaining >= 2 draft steps (n_max > 1)
+        llama_set_embeddings_nextn(ctx_dft, this->params.n_max > 1, /*masked*/ true);
 
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
@@ -2405,7 +2416,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto * smpl = smpls[seq_id].get();
 
                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
-                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                const float * h_row = (this->params.n_max > 1) ? llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]) : nullptr;
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 

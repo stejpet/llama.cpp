@@ -569,6 +569,502 @@ static __global__ void mul_mat_vec_q6_K_moe_gate_up_n34_split_wave64(
     }
 }
 
+
+// ============================================================================
+// VDR=4 (8 lanes per Q6_K block -> 64 lanes = ALL 8 Q6_K blocks of K=2048 in 1 shot!)
+// Uses 16-byte dwordx4 loads for ql/qh (2-byte aligned via memcpy) and 16-element
+// int16x2 accumulation (max |sum| = 8 * 32 * 127 = 32,512 <= 32,767: overflow-proof!).
+// 2-pass #pragma unroll 1 over {up, gate} keeps VGPRs <= 48 (5 waves/EU N=2..4, 7 waves/EU N=1, 0 spills).
+// ============================================================================
+static __device__ __forceinline__ int4 q6k_load_i4_b2(const char * __restrict__ p) {
+    int4 r;
+    __builtin_memcpy(&r, p, 16);
+    return r;
+}
+
+static __device__ __forceinline__ float q6k_dot_x1_saddr_vdr4(
+        const char * __restrict__ vx_exp,
+        const char * __restrict__ vy_e0,
+        const uint32_t x_blk_off,
+        const uint32_t x_ql_off,
+        const uint32_t x_qh_off,
+        const uint32_t x_sc_off,
+        const uint32_t y_qs_off,
+        const uint32_t y_ds_off,
+        const int vh_shift) {
+    constexpr uint32_t Y_BLK2 = 2u * (uint32_t) sizeof(block_q8_1);
+    const int4 vl4 = q6k_load_i4_b2(vx_exp + (size_t) x_ql_off);
+    const int4 vh4 = q6k_load_i4_b2(vx_exp + (size_t) x_qh_off + offsetof(block_q6_K, qh));
+    const int sc0  = *reinterpret_cast<const int8_t *>(vx_exp + (size_t) x_sc_off + offsetof(block_q6_K, scales));
+    const int sc1  = *reinterpret_cast<const int8_t *>(vx_exp + (size_t) x_sc_off + (offsetof(block_q6_K, scales) + 4));
+    const float d  = __half2float(*reinterpret_cast<const __half *>(vx_exp + (size_t) x_blk_off + offsetof(block_q6_K, d)));
+
+#if defined(__gfx900__)
+    uint32_t pa0 = 0, pa1 = 0;
+    auto do_half = [&](int vl0, int vl1, int vh0, int vh1, uint32_t yoff, bool first) {
+        const int2 y0 = *reinterpret_cast<const int2 *>(vy_e0 + (size_t) y_qs_off + yoff);
+        const int2 y1 = *reinterpret_cast<const int2 *>(vy_e0 + (size_t) y_qs_off + (Y_BLK2 + yoff));
+        auto dj = [&](int vl, int vhr, int y0w, int y1w, bool f) {
+            const int vh = vhr >> vh_shift;
+            uint32_t qe, qo, ye, yo;
+            ggml_gfx900_unpack_q6u4_evenodd((uint32_t) ((vl & 0x0F0F0F0F) | ((vh << 4) & 0x30303030)), qe, qo);
+            ggml_gfx900_unpack_i8x4_evenodd((uint32_t) y0w, ye, yo);
+            if (f) asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pa0) : "v"(qe), "v"(ye));
+            else   asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa0) : "v"(qe), "v"(ye));
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa0) : "v"(qo), "v"(yo));
+            ggml_gfx900_unpack_q6u4_evenodd((uint32_t) (((vl >> 4) & 0x0F0F0F0F) | (vh & 0x30303030)), qe, qo);
+            ggml_gfx900_unpack_i8x4_evenodd((uint32_t) y1w, ye, yo);
+            if (f) asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pa1) : "v"(qe), "v"(ye));
+            else   asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa1) : "v"(qe), "v"(ye));
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa1) : "v"(qo), "v"(yo));
+        };
+        dj(vl0, vh0, y0.x, y1.x, first);
+        dj(vl1, vh1, y0.y, y1.y, false);
+    };
+    do_half(vl4.x, vl4.y, vh4.x, vh4.y, 0u, true);
+    do_half(vl4.z, vl4.w, vh4.z, vh4.w, 8u, false);
+    const int sa0 = ggml_gfx900_hadd_i16x2(pa0);
+    const int sa1 = ggml_gfx900_hadd_i16x2(pa1);
+#else
+    int sa0 = 0, sa1 = 0;
+    auto dj = [&](int vl, int vhr, uint32_t yoff) {
+        const int vh = vhr >> vh_shift;
+        {
+            const uint32_t q6_u = (uint32_t) ((vl & 0x0F0F0F0F) | ((vh << 4) & 0x30303030));
+            const uint32_t q6_m = (~q6_u) & 0x20202020u;
+            const int      q6_s = (int) ((q6_u & 0x1F1F1F1Fu) | q6_m | (q6_m << 1) | (q6_m << 2));
+            sa0 = ggml_cuda_dp4a(q6_s, *reinterpret_cast<const int *>(vy_e0 + (size_t) y_qs_off + yoff), sa0);
+        }
+        {
+            const uint32_t q6_u = (uint32_t) (((vl >> 4) & 0x0F0F0F0F) | (vh & 0x30303030));
+            const uint32_t q6_m = (~q6_u) & 0x20202020u;
+            const int      q6_s = (int) ((q6_u & 0x1F1F1F1Fu) | q6_m | (q6_m << 1) | (q6_m << 2));
+            sa1 = ggml_cuda_dp4a(q6_s, *reinterpret_cast<const int *>(vy_e0 + (size_t) y_qs_off + (Y_BLK2 + yoff)), sa1);
+        }
+    };
+    dj(vl4.x, vh4.x, 0u); dj(vl4.y, vh4.y, 4u); dj(vl4.z, vh4.z, 8u); dj(vl4.w, vh4.w, 12u);
+#endif
+    const float ya0_d = __half2float(*reinterpret_cast<const __half *>(vy_e0 + (size_t) y_ds_off));
+    const float ya1_d = __half2float(*reinterpret_cast<const __half *>(vy_e0 + (size_t) y_ds_off + Y_BLK2));
+    return d * (ya0_d * (float) (sa0 * sc0) + ya1_d * (float) (sa1 * sc1));
+}
+
+static __device__ __forceinline__ void q6k_dot_x2_saddr_vdr4(
+        const char * __restrict__ vx_exp,
+        const char * __restrict__ vy_e0,
+        const char * __restrict__ vy_e1,
+        const uint32_t x_blk_off,
+        const uint32_t x_ql_off,
+        const uint32_t x_qh_off,
+        const uint32_t x_sc_off,
+        const uint32_t y_qs_off,
+        const uint32_t y_ds_off,
+        const int vh_shift,
+        float & acc0,
+        float & acc1) {
+    constexpr uint32_t Y_BLK2 = 2u * (uint32_t) sizeof(block_q8_1);
+    const int4 vl4 = q6k_load_i4_b2(vx_exp + (size_t) x_ql_off);
+    const int4 vh4 = q6k_load_i4_b2(vx_exp + (size_t) x_qh_off + offsetof(block_q6_K, qh));
+    const int sc0  = *reinterpret_cast<const int8_t *>(vx_exp + (size_t) x_sc_off + offsetof(block_q6_K, scales));
+    const int sc1  = *reinterpret_cast<const int8_t *>(vx_exp + (size_t) x_sc_off + (offsetof(block_q6_K, scales) + 4));
+    const float d  = __half2float(*reinterpret_cast<const __half *>(vx_exp + (size_t) x_blk_off + offsetof(block_q6_K, d)));
+
+#if defined(__gfx900__)
+    uint32_t pa0 = 0, pb0 = 0, pa1 = 0, pb1 = 0;
+    auto dj = [&](int vl, int vhr, uint32_t yoff, bool first) {
+        const int vh = vhr >> vh_shift;
+        uint32_t qe, qo, ye, yo;
+        {
+            ggml_gfx900_unpack_q6u4_evenodd((uint32_t) ((vl & 0x0F0F0F0F) | ((vh << 4) & 0x30303030)), qe, qo);
+            ggml_gfx900_unpack_i8x4_evenodd(*reinterpret_cast<const uint32_t *>(vy_e0 + (size_t) y_qs_off + yoff), ye, yo);
+            if (first) asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pa0) : "v"(qe), "v"(ye));
+            else       asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa0) : "v"(qe), "v"(ye));
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa0) : "v"(qo), "v"(yo));
+            ggml_gfx900_unpack_i8x4_evenodd(*reinterpret_cast<const uint32_t *>(vy_e1 + (size_t) y_qs_off + yoff), ye, yo);
+            if (first) asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pb0) : "v"(qe), "v"(ye));
+            else       asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pb0) : "v"(qe), "v"(ye));
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pb0) : "v"(qo), "v"(yo));
+        }
+        {
+            ggml_gfx900_unpack_q6u4_evenodd((uint32_t) (((vl >> 4) & 0x0F0F0F0F) | (vh & 0x30303030)), qe, qo);
+            ggml_gfx900_unpack_i8x4_evenodd(*reinterpret_cast<const uint32_t *>(vy_e0 + (size_t) y_qs_off + (Y_BLK2 + yoff)), ye, yo);
+            if (first) asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pa1) : "v"(qe), "v"(ye));
+            else       asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa1) : "v"(qe), "v"(ye));
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pa1) : "v"(qo), "v"(yo));
+            ggml_gfx900_unpack_i8x4_evenodd(*reinterpret_cast<const uint32_t *>(vy_e1 + (size_t) y_qs_off + (Y_BLK2 + yoff)), ye, yo);
+            if (first) asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pb1) : "v"(qe), "v"(ye));
+            else       asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pb1) : "v"(qe), "v"(ye));
+            asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(pb1) : "v"(qo), "v"(yo));
+        }
+    };
+    dj(vl4.x, vh4.x, 0u,  true);
+    dj(vl4.y, vh4.y, 4u,  false);
+    dj(vl4.z, vh4.z, 8u,  false);
+    dj(vl4.w, vh4.w, 12u, false);
+    const int sa0 = ggml_gfx900_hadd_i16x2(pa0);
+    const int sa1 = ggml_gfx900_hadd_i16x2(pa1);
+    const int sb0 = ggml_gfx900_hadd_i16x2(pb0);
+    const int sb1 = ggml_gfx900_hadd_i16x2(pb1);
+#else
+    int sa0 = 0, sa1 = 0, sb0 = 0, sb1 = 0;
+    auto dj = [&](int vl, int vhr, uint32_t yoff) {
+        const int vh = vhr >> vh_shift;
+        {
+            const uint32_t q6_u = (uint32_t) ((vl & 0x0F0F0F0F) | ((vh << 4) & 0x30303030));
+            const uint32_t q6_m = (~q6_u) & 0x20202020u;
+            const int      q6_s = (int) ((q6_u & 0x1F1F1F1Fu) | q6_m | (q6_m << 1) | (q6_m << 2));
+            sa0 = ggml_cuda_dp4a(q6_s, *reinterpret_cast<const int *>(vy_e0 + (size_t) y_qs_off + yoff), sa0);
+            sb0 = ggml_cuda_dp4a(q6_s, *reinterpret_cast<const int *>(vy_e1 + (size_t) y_qs_off + yoff), sb0);
+        }
+        {
+            const uint32_t q6_u = (uint32_t) (((vl >> 4) & 0x0F0F0F0F) | (vh & 0x30303030));
+            const uint32_t q6_m = (~q6_u) & 0x20202020u;
+            const int      q6_s = (int) ((q6_u & 0x1F1F1F1Fu) | q6_m | (q6_m << 1) | (q6_m << 2));
+            sa1 = ggml_cuda_dp4a(q6_s, *reinterpret_cast<const int *>(vy_e0 + (size_t) y_qs_off + (Y_BLK2 + yoff)), sa1);
+            sb1 = ggml_cuda_dp4a(q6_s, *reinterpret_cast<const int *>(vy_e1 + (size_t) y_qs_off + (Y_BLK2 + yoff)), sb1);
+        }
+    };
+    dj(vl4.x, vh4.x, 0u); dj(vl4.y, vh4.y, 4u); dj(vl4.z, vh4.z, 8u); dj(vl4.w, vh4.w, 12u);
+#endif
+    const float ya0_d = __half2float(*reinterpret_cast<const __half *>(vy_e0 + (size_t) y_ds_off));
+    const float ya1_d = __half2float(*reinterpret_cast<const __half *>(vy_e0 + (size_t) y_ds_off + Y_BLK2));
+    const float yb0_d = __half2float(*reinterpret_cast<const __half *>(vy_e1 + (size_t) y_ds_off));
+    const float yb1_d = __half2float(*reinterpret_cast<const __half *>(vy_e1 + (size_t) y_ds_off + Y_BLK2));
+    acc0 += d * (ya0_d * (float) (sa0 * sc0) + ya1_d * (float) (sa1 * sc1));
+    acc1 += d * (yb0_d * (float) (sb0 * sc0) + yb1_d * (float) (sb1 * sc1));
+}
+
+template <int nwarps_y, int min_waves_eu>
+__launch_bounds__(64 * nwarps_y, min_waves_eu)
+static __global__ void mul_mat_vec_q6_K_moe_gate_up_n1_vdr4_wave64(
+        const void * __restrict__ vx_up,
+        const void * __restrict__ vx_gate,
+        const block_q8_1 * __restrict__ vy,
+        const int32_t * __restrict__ ids,
+        float * __restrict__ dst,
+        const uint32_t nrows_x,
+        const uint3 nchannels_y,
+        const uint32_t stride_row_x,
+        const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y,
+        const uint32_t stride_channel_dst) {
+    const uint32_t row = (uint32_t) __builtin_amdgcn_readfirstlane((int) (blockIdx.x * nwarps_y + threadIdx.y));
+    if (row >= nrows_x) {
+        return;
+    }
+    const uint32_t channel_dst = blockIdx.y;
+    const int      lane        = threadIdx.x;
+    const int32_t  expert_id   = __builtin_amdgcn_readfirstlane(ids[channel_dst]);
+    if (expert_id < 0) {
+        if (lane == 0) {
+            dst[(size_t) channel_dst * stride_channel_dst + row] = 0.0f;
+        }
+        return;
+    }
+
+    const int kbx  = lane >> 3;
+    const int sub  = lane & 7;
+    const int half = sub >> 2;
+    const int rem  = sub & 3;
+    const int bq8  = 4 * half + (rem >> 1);
+    const int sc_o = 8 * half + rem;
+    const int vhs  = 2 * (rem >> 1);
+    const int qhb  = 8 * half + ((rem & 1) << 2);
+    const int qsi  = (rem & 1) << 2;
+
+    const size_t row_base_bytes = ((size_t) expert_id * stride_channel_x + (size_t) row * stride_row_x) * sizeof(block_q6_K);
+    const char * vx_up_row   = reinterpret_cast<const char *>(vx_up)   + row_base_bytes;
+    const char * vx_gate_row = reinterpret_cast<const char *>(vx_gate) + row_base_bytes;
+
+    const uint32_t xb  = (uint32_t) kbx * (uint32_t) sizeof(block_q6_K);
+    const uint32_t xql = xb + (uint32_t) (sub * 16);
+    const uint32_t xqh = xb + (uint32_t) (qhb * 4);
+    const uint32_t xsc = xb + (uint32_t) sc_o;
+    const uint32_t yds = (uint32_t) ((kbx * (QK_K / QK8_1) + bq8) * (int) sizeof(block_q8_1) + (int) offsetof(block_q8_1, ds));
+    const uint32_t yqs = (uint32_t) ((kbx * (QK_K / QK8_1) + bq8) * (int) sizeof(block_q8_1) + (int) offsetof(block_q8_1, qs) + qsi * 4);
+
+    const uint32_t cy0 = fastmodulo(channel_dst, nchannels_y);
+    const char * ye0 = reinterpret_cast<const char *>(vy + (size_t) cy0 * stride_channel_y);
+
+    float vals[2];
+#pragma unroll 1
+    for (int p = 0; p < 2; ++p) {
+        vals[p] = q6k_dot_x1_saddr_vdr4(p == 0 ? vx_up_row : vx_gate_row, ye0, xb, xql, xqh, xsc, yqs, yds, vhs);
+    }
+    warp_reduce_sum_interleaved<64, 2>(vals);
+
+    if (lane == 0) {
+#if defined(__gfx900__)
+        const float g_act = vals[1] * __builtin_amdgcn_rcpf(1.0f + __expf(-vals[1]));
+#else
+        const float g_act = vals[1] / (1.0f + exp2f(-vals[1] * 1.4426950408889634f));
+#endif
+        dst[(size_t) channel_dst * stride_channel_dst + row] = g_act * vals[0];
+    }
+}
+
+template <int nwarps_y, int min_waves_eu>
+__launch_bounds__(64 * nwarps_y, min_waves_eu)
+static __global__ void mul_mat_vec_q6_K_moe_gate_up_n2_vdr4_wave64(
+        const void * __restrict__ vx_up,
+        const void * __restrict__ vx_gate,
+        const block_q8_1 * __restrict__ vy,
+        const int32_t * __restrict__ ids,
+        float * __restrict__ dst,
+        const uint32_t nrows_x,
+        const uint3 nchannels_y,
+        const uint32_t nchannels_dst,
+        const uint32_t stride_row_x,
+        const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y,
+        const uint32_t stride_col_y,
+        const uint32_t stride_channel_dst,
+        const uint32_t stride_col_dst,
+        const uint32_t ids_stride) {
+    const uint32_t row = (uint32_t) __builtin_amdgcn_readfirstlane((int) (blockIdx.x * nwarps_y + threadIdx.y));
+    if (row >= nrows_x) {
+        return;
+    }
+    const uint32_t token       = blockIdx.z;
+    const uint32_t channel_dst = blockIdx.y;
+    const int      lane        = threadIdx.x;
+
+    const int32_t expert_id = __builtin_amdgcn_readfirstlane(ids[(size_t) token * ids_stride + channel_dst]);
+    if (expert_id < 0) {
+        if (lane == 0) {
+            dst[(size_t) token * stride_col_dst + (size_t) channel_dst * stride_channel_dst + row] = 0.0f;
+        }
+        return;
+    }
+
+    int match_ch1 = -1;
+    if (token == 1) {
+        for (uint32_t c = 0; c < nchannels_dst; ++c) {
+            if (__builtin_amdgcn_readfirstlane(ids[c]) == expert_id) {
+                return;
+            }
+        }
+    } else {
+        const int32_t * ids1 = ids + ids_stride;
+        for (uint32_t c = 0; c < nchannels_dst; ++c) {
+            if (__builtin_amdgcn_readfirstlane(ids1[c]) == expert_id) {
+                match_ch1 = (int) c;
+                break;
+            }
+        }
+    }
+
+    const size_t row_base_bytes = ((size_t) expert_id * stride_channel_x + (size_t) row * stride_row_x) * sizeof(block_q6_K);
+    const char * vx_up_row   = reinterpret_cast<const char *>(vx_up)   + row_base_bytes;
+    const char * vx_gate_row = reinterpret_cast<const char *>(vx_gate) + row_base_bytes;
+
+    const uint32_t cy0 = fastmodulo(channel_dst, nchannels_y);
+    const char * ye0 = reinterpret_cast<const char *>(vy + (size_t) token * stride_col_y + (size_t) cy0 * stride_channel_y);
+
+    if (match_ch1 < 0) {
+        float vals[2];
+#pragma unroll 1
+        for (int p = 0; p < 2; ++p) {
+            const int kbx  = lane >> 3;
+            const int sub  = lane & 7;
+            const int half = sub >> 2;
+            const int rem  = sub & 3;
+            const int bq8  = 4 * half + (rem >> 1);
+            const uint32_t xb  = (uint32_t) kbx * (uint32_t) sizeof(block_q6_K);
+            const uint32_t yds = (uint32_t) ((kbx * (QK_K / QK8_1) + bq8) * (int) sizeof(block_q8_1) + (int) offsetof(block_q8_1, ds));
+            vals[p] = q6k_dot_x1_saddr_vdr4(
+                p == 0 ? vx_up_row : vx_gate_row, ye0, xb,
+                xb + (uint32_t) (sub * 16),
+                xb + (uint32_t) ((8 * half + ((rem & 1) << 2)) * 4),
+                xb + (uint32_t) (8 * half + rem),
+                yds + (uint32_t) (offsetof(block_q8_1, qs) - offsetof(block_q8_1, ds) + ((rem & 1) << 4)),
+                yds, 2 * (rem >> 1));
+        }
+        warp_reduce_sum_interleaved<64, 2>(vals);
+        if (lane == 0) {
+#if defined(__gfx900__)
+            const float g_act = vals[1] * __builtin_amdgcn_rcpf(1.0f + __expf(-vals[1]));
+#else
+            const float g_act = vals[1] / (1.0f + exp2f(-vals[1] * 1.4426950408889634f));
+#endif
+            dst[(size_t) token * stride_col_dst + (size_t) channel_dst * stride_channel_dst + row] = g_act * vals[0];
+        }
+    } else {
+        const uint32_t cy1 = fastmodulo((uint32_t) match_ch1, nchannels_y);
+        const char * ye1 = reinterpret_cast<const char *>(vy + (size_t) stride_col_y + (size_t) cy1 * stride_channel_y);
+
+        float out0[2], out1[2];
+#pragma unroll 1
+        for (int p = 0; p < 2; ++p) {
+            const int kbx  = lane >> 3;
+            const int sub  = lane & 7;
+            const int half = sub >> 2;
+            const int rem  = sub & 3;
+            const int bq8  = 4 * half + (rem >> 1);
+            const uint32_t xb  = (uint32_t) kbx * (uint32_t) sizeof(block_q6_K);
+            const uint32_t yds = (uint32_t) ((kbx * (QK_K / QK8_1) + bq8) * (int) sizeof(block_q8_1) + (int) offsetof(block_q8_1, ds));
+            float pair[2] = { 0.0f, 0.0f };
+            q6k_dot_x2_saddr_vdr4(
+                p == 0 ? vx_up_row : vx_gate_row, ye0, ye1, xb,
+                xb + (uint32_t) (sub * 16),
+                xb + (uint32_t) ((8 * half + ((rem & 1) << 2)) * 4),
+                xb + (uint32_t) (8 * half + rem),
+                yds + (uint32_t) (offsetof(block_q8_1, qs) - offsetof(block_q8_1, ds) + ((rem & 1) << 4)),
+                yds, 2 * (rem >> 1), pair[0], pair[1]);
+            warp_reduce_sum_interleaved<64, 2>(pair);
+            out0[p] = pair[0];
+            out1[p] = pair[1];
+        }
+        if (lane == 0) {
+#if defined(__gfx900__)
+            const float g0 = out0[1] * __builtin_amdgcn_rcpf(1.0f + __expf(-out0[1]));
+            const float g1 = out1[1] * __builtin_amdgcn_rcpf(1.0f + __expf(-out1[1]));
+#else
+            const float g0 = out0[1] / (1.0f + exp2f(-out0[1] * 1.4426950408889634f));
+            const float g1 = out1[1] / (1.0f + exp2f(-out1[1] * 1.4426950408889634f));
+#endif
+            dst[(size_t) channel_dst * stride_channel_dst + row] = g0 * out0[0];
+            dst[(size_t) stride_col_dst + (size_t) match_ch1 * stride_channel_dst + row] = g1 * out1[0];
+        }
+    }
+}
+
+template <int nwarps_y, int min_waves_eu>
+__launch_bounds__(64 * nwarps_y, min_waves_eu)
+static __global__ void mul_mat_vec_q6_K_moe_gate_up_n34_vdr4_wave64(
+        const void * __restrict__ vx_up,
+        const void * __restrict__ vx_gate,
+        const block_q8_1 * __restrict__ vy,
+        const int32_t * __restrict__ ids,
+        float * __restrict__ dst,
+        const uint32_t nrows_x,
+        const uint3 nchannels_y,
+        const uint32_t nchannels_dst,
+        const uint32_t ncols_dst,
+        const uint32_t stride_row_x,
+        const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y,
+        const uint32_t stride_col_y,
+        const uint32_t stride_channel_dst,
+        const uint32_t stride_col_dst,
+        const uint32_t ids_stride) {
+    const uint32_t row = (uint32_t) __builtin_amdgcn_readfirstlane((int) (blockIdx.x * nwarps_y + threadIdx.y));
+    if (row >= nrows_x) {
+        return;
+    }
+    const uint32_t channel_dst = blockIdx.y;
+    const uint32_t token       = blockIdx.z;
+    const int      lane        = threadIdx.x;
+
+    const int32_t expert_id = __builtin_amdgcn_readfirstlane(ids[(size_t) token * ids_stride + channel_dst]);
+    if (expert_id < 0) {
+        if (lane == 0) {
+            dst[(size_t) token * stride_col_dst + (size_t) channel_dst * stride_channel_dst + row] = 0.0f;
+        }
+        return;
+    }
+
+    int earlier_cnt = 0;
+    for (uint32_t t = 0; t < token; ++t) {
+        const int32_t * idst = ids + (size_t) t * ids_stride;
+        for (uint32_t c = 0; c < nchannels_dst; ++c) {
+            if (__builtin_amdgcn_readfirstlane(idst[c]) == expert_id) {
+                ++earlier_cnt;
+                break;
+            }
+        }
+    }
+    if ((earlier_cnt & 1) != 0) {
+        return;
+    }
+    int match_tok = -1, match_ch = -1;
+    for (uint32_t t = token + 1; t < ncols_dst; ++t) {
+        const int32_t * idst = ids + (size_t) t * ids_stride;
+        for (uint32_t c = 0; c < nchannels_dst; ++c) {
+            if (__builtin_amdgcn_readfirstlane(idst[c]) == expert_id) {
+                match_tok = (int) t;
+                match_ch  = (int) c;
+                break;
+            }
+        }
+        if (match_tok >= 0) break;
+    }
+
+    const size_t row_base_bytes = ((size_t) expert_id * stride_channel_x + (size_t) row * stride_row_x) * sizeof(block_q6_K);
+    const char * vx_up_row   = reinterpret_cast<const char *>(vx_up)   + row_base_bytes;
+    const char * vx_gate_row = reinterpret_cast<const char *>(vx_gate) + row_base_bytes;
+
+    const uint32_t cy0 = fastmodulo(channel_dst, nchannels_y);
+    const char * ye0 = reinterpret_cast<const char *>(vy + (size_t) token * stride_col_y + (size_t) cy0 * stride_channel_y);
+
+    if (match_tok < 0) {
+        float vals[2];
+#pragma unroll 1
+        for (int p = 0; p < 2; ++p) {
+            const int kbx  = lane >> 3;
+            const int sub  = lane & 7;
+            const int half = sub >> 2;
+            const int rem  = sub & 3;
+            const int bq8  = 4 * half + (rem >> 1);
+            const uint32_t xb  = (uint32_t) kbx * (uint32_t) sizeof(block_q6_K);
+            const uint32_t yds = (uint32_t) ((kbx * (QK_K / QK8_1) + bq8) * (int) sizeof(block_q8_1) + (int) offsetof(block_q8_1, ds));
+            vals[p] = q6k_dot_x1_saddr_vdr4(
+                p == 0 ? vx_up_row : vx_gate_row, ye0, xb,
+                xb + (uint32_t) (sub * 16),
+                xb + (uint32_t) ((8 * half + ((rem & 1) << 2)) * 4),
+                xb + (uint32_t) (8 * half + rem),
+                yds + (uint32_t) (offsetof(block_q8_1, qs) - offsetof(block_q8_1, ds) + ((rem & 1) << 4)),
+                yds, 2 * (rem >> 1));
+        }
+        warp_reduce_sum_interleaved<64, 2>(vals);
+        if (lane == 0) {
+#if defined(__gfx900__)
+            const float g_act = vals[1] * __builtin_amdgcn_rcpf(1.0f + __expf(-vals[1]));
+#else
+            const float g_act = vals[1] / (1.0f + exp2f(-vals[1] * 1.4426950408889634f));
+#endif
+            dst[(size_t) token * stride_col_dst + (size_t) channel_dst * stride_channel_dst + row] = g_act * vals[0];
+        }
+    } else {
+        const uint32_t cy1 = fastmodulo((uint32_t) match_ch, nchannels_y);
+        const char * ye1 = reinterpret_cast<const char *>(vy + (size_t) match_tok * stride_col_y + (size_t) cy1 * stride_channel_y);
+
+        float out0[2], out1[2];
+#pragma unroll 1
+        for (int p = 0; p < 2; ++p) {
+            const int kbx  = lane >> 3;
+            const int sub  = lane & 7;
+            const int half = sub >> 2;
+            const int rem  = sub & 3;
+            const int bq8  = 4 * half + (rem >> 1);
+            const uint32_t xb  = (uint32_t) kbx * (uint32_t) sizeof(block_q6_K);
+            const uint32_t yds = (uint32_t) ((kbx * (QK_K / QK8_1) + bq8) * (int) sizeof(block_q8_1) + (int) offsetof(block_q8_1, ds));
+            float pair[2] = { 0.0f, 0.0f };
+            q6k_dot_x2_saddr_vdr4(
+                p == 0 ? vx_up_row : vx_gate_row, ye0, ye1, xb,
+                xb + (uint32_t) (sub * 16),
+                xb + (uint32_t) ((8 * half + ((rem & 1) << 2)) * 4),
+                xb + (uint32_t) (8 * half + rem),
+                yds + (uint32_t) (offsetof(block_q8_1, qs) - offsetof(block_q8_1, ds) + ((rem & 1) << 4)),
+                yds, 2 * (rem >> 1), pair[0], pair[1]);
+            warp_reduce_sum_interleaved<64, 2>(pair);
+            out0[p] = pair[0];
+            out1[p] = pair[1];
+        }
+        if (lane == 0) {
+#if defined(__gfx900__)
+            const float g0 = out0[1] * __builtin_amdgcn_rcpf(1.0f + __expf(-out0[1]));
+            const float g1 = out1[1] * __builtin_amdgcn_rcpf(1.0f + __expf(-out1[1]));
+#else
+            const float g0 = out0[1] / (1.0f + exp2f(-out0[1] * 1.4426950408889634f));
+            const float g1 = out1[1] / (1.0f + exp2f(-out1[1] * 1.4426950408889634f));
+#endif
+            dst[(size_t) token     * stride_col_dst + (size_t) channel_dst * stride_channel_dst + row] = g0 * out0[0];
+            dst[(size_t) match_tok * stride_col_dst + (size_t) match_ch    * stride_channel_dst + row] = g1 * out1[0];
+        }
+    }
+}
+
 bool ggml_hip_launch_q6_K_moe_gate_up_dedup(
         const void * vx_up,
         const void * vx_gate,
@@ -592,7 +1088,41 @@ bool ggml_hip_launch_q6_K_moe_gate_up_dedup(
         const char * env = getenv("GGML_HIP_MOE_Q6K_V2");
         return !(env != nullptr && atoi(env) == 0);
     }();
-    if (!enabled || ncols_dst < 2 || ncols_dst > 4) {
+    static const bool enable_vdr4 = [] {
+        const char * env = getenv("GGML_HIP_MOE_Q6K_VDR4");
+        return !(env != nullptr && atoi(env) == 0);
+    }();
+    if (!enabled || ncols_dst < 1 || ncols_dst > 4) {
+        return false;
+    }
+
+    // VDR=4 zero-loop 16B dwordx4 path for K == 2048 (8 Q6_K blocks = 1 wave64, 0 spills!)
+    if (enable_vdr4 && ncols_x == 8u * QK_K) {
+        constexpr int nwarps_v4 = 2;
+        const dim3 bdims_v4(64, nwarps_v4, 1);
+        const dim3 gdims_v4((nrows_x + nwarps_v4 - 1) / nwarps_v4, nchannels_dst, ncols_dst);
+        if (ncols_dst == 1) {
+            mul_mat_vec_q6_K_moe_gate_up_n1_vdr4_wave64<nwarps_v4, 6><<<gdims_v4, bdims_v4, 0, stream>>>(
+                vx_up, vx_gate, (const block_q8_1 *) vy, ids, dst,
+                nrows_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst);
+        } else if (ncols_dst == 2) {
+            mul_mat_vec_q6_K_moe_gate_up_n2_vdr4_wave64<nwarps_v4, 5><<<gdims_v4, bdims_v4, 0, stream>>>(
+                vx_up, vx_gate, (const block_q8_1 *) vy, ids, dst,
+                nrows_x, nchannels_y, nchannels_dst,
+                stride_row_x, stride_channel_x, stride_channel_y, stride_col_y,
+                stride_channel_dst, stride_col_dst, ids_stride);
+        } else {
+            mul_mat_vec_q6_K_moe_gate_up_n34_vdr4_wave64<nwarps_v4, 5><<<gdims_v4, bdims_v4, 0, stream>>>(
+                vx_up, vx_gate, (const block_q8_1 *) vy, ids, dst,
+                nrows_x, nchannels_y, nchannels_dst, ncols_dst,
+                stride_row_x, stride_channel_x, stride_channel_y, stride_col_y,
+                stride_channel_dst, stride_col_dst, ids_stride);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+
+    if (ncols_dst < 2) {
         return false;
     }
 

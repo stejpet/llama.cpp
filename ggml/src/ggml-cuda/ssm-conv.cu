@@ -69,60 +69,70 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
     const int tid  = threadIdx.x;
     const int bidx = blockIdx.x;
     const int bidy = blockIdx.y;
-    const int bidz = blockIdx.z;
 
-    const T *     x_block = (const T *) ((const char *) src0 + bidx * src0_nb2 + bidy * split_d_inner * src0_nb1 +
-                                         bidz * split_n_t * src0_nb0);
     const float * w_block = (const float *) ((const char *) src1 + bidy * split_d_inner * src1_nb1);
-    T *           y_block =
-        (T *) ((char *) dst + bidx * dst_nb2 + bidz * split_n_t * dst_nb1 + bidy * split_d_inner * dst_nb0);
-
     const int stride_x = src0_nb1 / sizeof(T);
     const int stride_w = src1_nb1 / sizeof(float);
     const int stride_y = dst_nb1 / sizeof(T);
-
-    const int64_t local_n_t = min(split_n_t, n_t - bidz * split_n_t);
-    const int     n_cols    = d_conv - 1 + split_n_t;
+    const int n_cols   = d_conv - 1 + split_n_t;
 
     extern __shared__ float smem[];
 
-    constexpr int load_cols   = d_conv - 1 + split_n_t;
-    constexpr int total_elems = split_d_inner * load_cols;
-    int row = tid / load_cols;
-    int col = tid % load_cols;
-#pragma unroll
-    for (int idx = 0; idx < total_elems; idx += split_d_inner) {
-        if (row < (int)split_d_inner) {
-            smem[row * n_cols + col] = ggml_cuda_cast<float>(x_block[row * stride_x + col]);
-        }
-
-        col += split_d_inner;
-        row += col / load_cols;
-        col  = col % load_cols;
-        if ((size_t) idx >= total_elems - tid - split_d_inner) {
-            break;
-        }
-    }
-    __syncthreads();
-
-    // Load weights into registers (done once, small)
+    // Load weights & bias into registers ONCE across all z-chunks
     float w[d_conv] = { 0.0f };
 #pragma unroll
     for (size_t j = 0; j < d_conv; j++) {
         w[j] = w_block[tid * stride_w + j];
     }
+    const float b = bias != nullptr ? bias[bidy * split_d_inner + tid] : 0.0f;
 
-    float b = bias != nullptr ? bias[bidy * split_d_inner + tid] : 0.0f;
+    const int64_t n_chunks = (n_t + split_n_t - 1) / split_n_t;
+    for (int64_t bidz = blockIdx.z; bidz < n_chunks; bidz += gridDim.z) {
+        const T * x_block = (const T *) ((const char *) src0 + bidx * src0_nb2 + bidy * split_d_inner * src0_nb1 +
+                                         bidz * split_n_t * src0_nb0);
+        T *       y_block =
+            (T *) ((char *) dst + bidx * dst_nb2 + bidz * split_n_t * dst_nb1 + bidy * split_d_inner * dst_nb0);
+        const int64_t local_n_t = min(split_n_t, n_t - bidz * split_n_t);
 
-    // Compute from shared memory
-    for (int64_t i = 0; i < local_n_t; i++) {
-        float sumf = 0.0f;
-#pragma unroll
-        for (size_t j = 0; j < d_conv; j++) {
-            sumf += smem[tid * n_cols + i + j] * w[j];
+        constexpr int load_cols   = d_conv - 1 + split_n_t;
+        constexpr int total_elems = split_d_inner * load_cols;
+        int row = tid / load_cols;
+        int col = tid % load_cols;
+#pragma unroll 1
+        for (int idx = 0; idx < total_elems; idx += split_d_inner) {
+            if (row < (int)split_d_inner) {
+                smem[row * n_cols + col] = ggml_cuda_cast<float>(x_block[row * stride_x + col]);
+            }
+
+            col += split_d_inner;
+            row += col / load_cols;
+            col  = col % load_cols;
+            if ((size_t) idx >= total_elems - tid - split_d_inner) {
+                break;
+            }
         }
-        sumf += b;
-        y_block[i * stride_y + tid] = ggml_cuda_cast<T>(apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf);
+        __syncthreads();
+
+        for (int64_t i = 0; i < local_n_t; i++) {
+            float sumf = 0.0f;
+#pragma unroll
+            for (size_t j = 0; j < d_conv; j++) {
+                sumf += smem[tid * n_cols + i + j] * w[j];
+            }
+            sumf += b;
+            float out = sumf;
+            if constexpr (apply_silu) {
+#if defined(__gfx900__)
+                out = sumf * __builtin_amdgcn_rcpf(1.0f + __expf(-sumf));
+#else
+                out = ggml_cuda_op_silu_single(sumf);
+#endif
+            }
+            y_block[i * stride_y + tid] = ggml_cuda_cast<T>(out);
+        }
+        if (bidz + gridDim.z < n_chunks) {
+            __syncthreads();
+        }
     }
 }
 
@@ -230,7 +240,15 @@ static void ssm_conv_cuda(const T * src0, const float * src1, const float * bias
                                                                         src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
         } else {
             const int64_t split_n_t = 32;
-            dim3          blocks(n_s, (nr + threads - 1) / threads, (n_t + split_n_t - 1) / split_n_t);
+            const int64_t ny = (nr + threads - 1) / threads;
+            int64_t       nz = (n_t + split_n_t - 1) / split_n_t;
+#if defined(GGML_USE_HIP)
+            const int64_t max_nz = std::max<int64_t>(1, 256 / std::max<int64_t>(1, n_s * ny));
+            if (nz > max_nz) {
+                nz = max_nz;
+            }
+#endif
+            dim3          blocks(n_s, ny, nz);
             const size_t  smem_size = threads * (kNC - 1 + split_n_t) * sizeof(float);
             ssm_conv_long_token<T, apply_silu, threads, kNC, split_n_t><<<blocks, threads, smem_size, stream>>>(
                 src0, src1, bias, src0_nb0, src0_nb1, src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
