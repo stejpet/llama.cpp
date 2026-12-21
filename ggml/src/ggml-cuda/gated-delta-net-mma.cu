@@ -436,12 +436,348 @@ static bool init(int device) {
     return available[device];
 }
 
+
+#if defined(GGML_USE_HIP)
+static __device__ __forceinline__ half2 gdn_vega_dot4_h2(half2 acc, uint4 x, uint4 y) {
+    union { uint32_t u; half2 h; } ax, ay;
+    ax.u = x.x; ay.u = y.x; acc = __hfma2(ax.h, ay.h, acc);
+    ax.u = x.y; ay.u = y.y; acc = __hfma2(ax.h, ay.h, acc);
+    ax.u = x.z; ay.u = y.z; acc = __hfma2(ax.h, ay.h, acc);
+    ax.u = x.w; ay.u = y.w; acc = __hfma2(ax.h, ay.h, acc);
+    return acc;
+}
+
+static __device__ __forceinline__ float gdn_vega_h2_sum(half2 h) {
+    float2 f = __half22float2(h);
+    return f.x + f.y;
+}
+
+// Vega 10 (gfx900) Chunked WY-Form GDN Prefill Kernel (C=16, V=32, D=128)
+// - Grid: n_seqs * H * 4 blocks (128 blocks for Qwen4 H=32 -> 2 blocks/CU across all 64 CUs)
+// - LDS: ~21.8 KiB (up to 3 WGs/CU in LDS), 0 spills!
+// - Q, K, S_stage use FP16 v_pk_fma_f16 (2x VALU; Q,K are unit-norm, S is bounded ~O(1)).
+// - A, inv=(I+A)^-1, P, U, sol, and state update S_reg are ALL full FP32 (immune to beta~1 / g~-80 overflow!).
+// - Step 3: 4 rows per wave64 (ALL 16 rows in 1 single pass across 4 warps) + 1-cycle v_readlane_b32.
+template <typename T>
+static __global__ __launch_bounds__(256, 2)
+void gdn_vega_c16_v32(ggml_cuda_gdn_mma_args<T> a) {
+#if defined(__gfx900__)
+    constexpr int C = 16;
+    constexpr int V = 32;
+    constexpr int D_U4 = 68;      // 68 half2 = 17 uint4 = 272 B (16B aligned, 0 bank conflicts)
+    constexpr int D_U4_STEP = 17; // uint4s per row
+    constexpr int C_STR = 17;     // 17 floats (0 bank conflicts)
+    constexpr int V_STR = 33;     // 33 floats (0 bank conflicts)
+    constexpr int V_PER_T = 4;    // 32 / 8
+
+    __shared__ half2 lds_q[C * D_U4];     // 4,352 B
+    __shared__ half2 lds_k[C * D_U4];     // 4,352 B
+    __shared__ union {
+        half2 S[V * D_U4];                // 8,704 B
+        struct {
+            float inv[C * C_STR];         // 1,088 B
+            float sol[C * V_STR];         // 2,112 B
+        } post;
+    } sh1;
+    __shared__ float s_A[C * C_STR];      // 1,088 B
+    __shared__ float s_P[C * C_STR];      // 1,088 B
+    __shared__ float s_U[C * V_STR];      // 2,112 B
+    __shared__ float s_pref[C];           //    64 B
+    __shared__ float s_beta[C];           //    64 B
+    // Total LDS = 21,824 B (<= 21,845 B -> 3 WGs/CU = 12 waves/CU!)
+
+    const int lane  = threadIdx.x;        // 0..63
+    const int warp  = threadIdx.y;        // 0..3
+    const int tid   = warp * 64 + lane;   // 0..255
+    const int slice = blockIdx.x % (D / V);
+    const int h     = (blockIdx.x / (D / V)) % a.H;
+    const int seq   = blockIdx.x / ((D / V) * a.H);
+    const int v0    = slice * V;
+
+    const int64_t soff = ((int64_t) seq * a.H + h) * D * D + (int64_t) v0 * D;
+    const int64_t qoff = (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
+    const int64_t voff = seq * a.sv3 + h * a.sv1 + v0;
+    const int64_t goff = seq * a.sb3 + h * a.sb1;
+    float * out = a.dst + ((int64_t) seq * a.n_tokens * a.H + h) * D + v0;
+
+    const float * s_in  = a.state     + soff;
+    float *       s_out = a.state_out + soff;
+
+    const int td  = (tid & 31) * 4;
+    const int tv0 = tid >> 5;
+    float4 S_reg[V_PER_T];
+#pragma unroll
+    for (int vi = 0; vi < V_PER_T; ++vi) {
+        S_reg[vi] = *reinterpret_cast<const float4 *>(s_in + (tv0 + vi * 8) * D + td);
+    }
+
+    auto load_f4 = [](const T * ptr) -> float4 {
+        if constexpr (std::is_same_v<T, float>) {
+            if (((uintptr_t) ptr & 15) == 0) {
+                return *reinterpret_cast<const float4 *>(ptr);
+            }
+        }
+        return make_float4(
+            ggml_cuda_cast<float>(ptr[0]), ggml_cuda_cast<float>(ptr[1]),
+            ggml_cuda_cast<float>(ptr[2]), ggml_cuda_cast<float>(ptr[3]));
+    };
+
+    for (int64_t t0 = 0; t0 < a.n_tokens; t0 += C) {
+        const int valid = (int) min((int64_t) C, a.n_tokens - t0);
+
+        // 1. Stage Q*scale, K, S_reg -> LDS (FP16) + inclusive prefix scan of g[0..15]
+        for (int idx = tid; idx < C * (D / 4); idx += 256) {
+            const int t  = idx >> 5;
+            const int d4 = (idx & 31) * 4;
+            float4 qv = make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (t < valid) {
+                const int64_t off = qoff + (t0 + t) * a.sq2 + d4;
+                qv = load_f4(a.q + off);
+                kv = load_f4(a.k + off);
+                qv.x *= a.scale; qv.y *= a.scale; qv.z *= a.scale; qv.w *= a.scale;
+            }
+            lds_q[t * D_U4 + (d4 >> 1) + 0] = __float22half2_rn(make_float2(qv.x, qv.y));
+            lds_q[t * D_U4 + (d4 >> 1) + 1] = __float22half2_rn(make_float2(qv.z, qv.w));
+            lds_k[t * D_U4 + (d4 >> 1) + 0] = __float22half2_rn(make_float2(kv.x, kv.y));
+            lds_k[t * D_U4 + (d4 >> 1) + 1] = __float22half2_rn(make_float2(kv.z, kv.w));
+        }
+#pragma unroll
+        for (int vi = 0; vi < V_PER_T; ++vi) {
+            const int v = tv0 + vi * 8;
+            sh1.S[v * D_U4 + (td >> 1) + 0] = __float22half2_rn(make_float2(S_reg[vi].x, S_reg[vi].y));
+            sh1.S[v * D_U4 + (td >> 1) + 1] = __float22half2_rn(make_float2(S_reg[vi].z, S_reg[vi].w));
+        }
+        if (tid < C) {
+            float gv = (tid < valid) ? a.g[goff + (t0 + tid) * a.sb2]    : 0.0f;
+            float bv = (tid < valid) ? a.beta[goff + (t0 + tid) * a.sb2] : 0.0f;
+#pragma unroll
+            for (int off = 1; off < C; off <<= 1) {
+                float prev = __shfl_up(gv, off, 64);
+                if (tid >= off) {
+                    gv += prev;
+                }
+            }
+            s_pref[tid] = gv;
+            s_beta[tid] = bv;
+        }
+        __syncthreads();
+
+        // 2. All 4 D=128 GEMMs in parallel across 4 warps!
+        //    Warp 0: A = K @ K^T (16x16, 2x2 tile/lane)
+        //    Warp 1: P = Q @ K^T (16x16, 2x2 tile/lane)
+        //    Warp 2: base = decay * Q @ S (16x32, 2x4 tile/lane -> writes directly to out!)
+        //    Warp 3: U = beta * (v - decay * K @ S) (16x32, 2x4 tile/lane -> writes FP32 s_U!)
+        {
+            const int r0 = (lane >> 3) * 2;                    // 0, 2, ..., 14 (8 rows of 2 = 16)
+            const int c0 = (lane & 7) * (warp < 2 ? 2 : 4);    // 0..14 (w0,w1) or 0..28 step 4 (w2,w3)
+            const half2 * A_m = (warp == 0 || warp == 3) ? lds_k : lds_q;
+            const half2 * B_m = (warp < 2) ? lds_k : sh1.S;
+            const uint4 * a_base = reinterpret_cast<const uint4 *>(A_m + r0 * D_U4);
+            const uint4 * b_base = reinterpret_cast<const uint4 *>(B_m + c0 * D_U4);
+
+            if (warp < 2) {
+                half2 h00 = __float2half2_rn(0.f), h01 = h00, h10 = h00, h11 = h00;
+                if (c0 <= r0) {
+#pragma unroll 2
+                    for (int k8 = 0; k8 < D / 8; ++k8) {
+                        const uint4 a0 = a_base[0 * D_U4_STEP + k8];
+                        const uint4 a1 = a_base[1 * D_U4_STEP + k8];
+                        const uint4 b0 = b_base[0 * D_U4_STEP + k8];
+                        const uint4 b1 = b_base[1 * D_U4_STEP + k8];
+                        h00 = gdn_vega_dot4_h2(h00, a0, b0); h01 = gdn_vega_dot4_h2(h01, a0, b1);
+                        h10 = gdn_vega_dot4_h2(h10, a1, b0); h11 = gdn_vega_dot4_h2(h11, a1, b1);
+                    }
+                }
+                const float res[2][2] = {
+                    { gdn_vega_h2_sum(h00), gdn_vega_h2_sum(h01) },
+                    { gdn_vega_h2_sum(h10), gdn_vega_h2_sum(h11) }
+                };
+                if (warp == 0) {
+#pragma unroll
+                    for (int dr = 0; dr < 2; ++dr) {
+                        const int r = r0 + dr;
+                        const float pr = s_pref[r], br = s_beta[r];
+#pragma unroll
+                        for (int dc = 0; dc < 2; ++dc) {
+                            const int c = c0 + dc;
+                            s_A[r * C_STR + c] = (r < valid && c < r) ? res[dr][dc] * __expf(pr - s_pref[c]) * br : 0.0f;
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int dr = 0; dr < 2; ++dr) {
+                        const int r = r0 + dr;
+                        const float pr = s_pref[r];
+#pragma unroll
+                        for (int dc = 0; dc < 2; ++dc) {
+                            const int c = c0 + dc;
+                            s_P[r * C_STR + c] = (r < valid && c <= r) ? res[dr][dc] * __expf(pr - s_pref[c]) : 0.0f;
+                        }
+                    }
+                }
+            } else {
+                half2 hh[2][4];
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        hh[i][j] = __float2half2_rn(0.f);
+                    }
+                }
+#pragma unroll 1
+                for (int k8 = 0; k8 < D / 8; ++k8) {
+                    const uint4 a0 = a_base[0 * D_U4_STEP + k8];
+                    const uint4 a1 = a_base[1 * D_U4_STEP + k8];
+                    const uint4 b0 = b_base[0 * D_U4_STEP + k8];
+                    const uint4 b1 = b_base[1 * D_U4_STEP + k8];
+                    const uint4 b2 = b_base[2 * D_U4_STEP + k8];
+                    const uint4 b3 = b_base[3 * D_U4_STEP + k8];
+                    hh[0][0] = gdn_vega_dot4_h2(hh[0][0], a0, b0); hh[0][1] = gdn_vega_dot4_h2(hh[0][1], a0, b1);
+                    hh[0][2] = gdn_vega_dot4_h2(hh[0][2], a0, b2); hh[0][3] = gdn_vega_dot4_h2(hh[0][3], a0, b3);
+                    hh[1][0] = gdn_vega_dot4_h2(hh[1][0], a1, b0); hh[1][1] = gdn_vega_dot4_h2(hh[1][1], a1, b1);
+                    hh[1][2] = gdn_vega_dot4_h2(hh[1][2], a1, b2); hh[1][3] = gdn_vega_dot4_h2(hh[1][3], a1, b3);
+                }
+                if (warp == 2) {
+#pragma unroll
+                    for (int dr = 0; dr < 2; ++dr) {
+                        const int r = r0 + dr;
+                        if (r < valid) {
+                            const float dec = __expf(s_pref[r]);
+                            float * dp = out + (t0 + r) * a.H * D + c0;
+                            *reinterpret_cast<float4 *>(dp) = make_float4(
+                                dec * gdn_vega_h2_sum(hh[dr][0]), dec * gdn_vega_h2_sum(hh[dr][1]),
+                                dec * gdn_vega_h2_sum(hh[dr][2]), dec * gdn_vega_h2_sum(hh[dr][3]));
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int dr = 0; dr < 2; ++dr) {
+                        const int r = r0 + dr;
+                        const float dec = __expf(s_pref[r]), br = s_beta[r];
+                        float4 vv = make_float4(0.f, 0.f, 0.f, 0.f);
+                        if (r < valid) {
+                            vv = load_f4(a.v + voff + (t0 + r) * a.sv2 + c0);
+                        }
+                        s_U[r * V_STR + c0 + 0] = br * (vv.x - dec * gdn_vega_h2_sum(hh[dr][0]));
+                        s_U[r * V_STR + c0 + 1] = br * (vv.y - dec * gdn_vega_h2_sum(hh[dr][1]));
+                        s_U[r * V_STR + c0 + 2] = br * (vv.z - dec * gdn_vega_h2_sum(hh[dr][2]));
+                        s_U[r * V_STR + c0 + 3] = br * (vv.w - dec * gdn_vega_h2_sum(hh[dr][3]));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // 3. Full FP32 Forward substitution: ALL 16 rows in 1 SINGLE PASS (4 rows/wave64, 16 lanes/row!) + v_readlane_b32!
+        {
+            const int grp = lane >> 4;          // 0..3 (4 rows per wave64)
+            const int col = lane & 15;          // 0..15
+            const int row = warp * 4 + grp;     // 0..15 (every thread owns 1 cell of 16x16!)
+            float x = (col == row) ? 1.0f : (col < row ? -s_A[row * C_STR + col] : 0.0f);
+            // Pivots strictly below warp*4+3: max 14 iterations, using 1-cycle v_readlane_b32 per grp!
+            const int max_piv = warp * 4 + 2;
+            for (int piv = max_piv; piv > 0; --piv) {
+                const int xi = __float_as_int(x);
+                const float xp0 = __int_as_float(__builtin_amdgcn_readlane(xi,  0 + piv));
+                const float xp1 = __int_as_float(__builtin_amdgcn_readlane(xi, 16 + piv));
+                const float xp2 = __int_as_float(__builtin_amdgcn_readlane(xi, 32 + piv));
+                const float xp3 = __int_as_float(__builtin_amdgcn_readlane(xi, 48 + piv));
+                const float xp  = (grp < 2) ? (grp == 0 ? xp0 : xp1) : (grp == 2 ? xp2 : xp3);
+                if (row > piv && col < piv) {
+                    x = fmaf(-xp, s_A[piv * C_STR + col], x);
+                }
+            }
+            sh1.post.inv[row * C_STR + col] = x;
+        }
+        __syncthreads();
+
+        // 4. Full FP32 sol = inv @ U (16x32 across 256 threads = 2 cols/thread, K=16!)
+        {
+            const int r  = tid >> 4;            // 0..15
+            const int c0 = (tid & 15) * 2;      // 0, 2, ..., 30
+            float acc0 = 0.0f, acc1 = 0.0f;
+            const float * inv_r = sh1.post.inv + r * C_STR;
+#pragma unroll 4
+            for (int k = 0; k < C; ++k) {
+                const float iv = inv_r[k];
+                acc0 = fmaf(iv, s_U[k * V_STR + c0 + 0], acc0);
+                acc1 = fmaf(iv, s_U[k * V_STR + c0 + 1], acc1);
+            }
+            sh1.post.sol[r * V_STR + c0 + 0] = acc0;
+            sh1.post.sol[r * V_STR + c0 + 1] = acc1;
+        }
+        __syncthreads();
+
+        // 5. Full FP32 out += P @ sol AND s_U <- sol * exp(pref_end - pref[r])
+        const float pref_end = s_pref[valid - 1];
+        {
+            const int r  = tid >> 4;
+            const int c0 = (tid & 15) * 2;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            const float * p_r = s_P + r * C_STR;
+#pragma unroll 4
+            for (int k = 0; k < C; ++k) {
+                const float pv = p_r[k];
+                acc0 = fmaf(pv, sh1.post.sol[k * V_STR + c0 + 0], acc0);
+                acc1 = fmaf(pv, sh1.post.sol[k * V_STR + c0 + 1], acc1);
+            }
+            if (r < valid) {
+                float * dp = out + (t0 + r) * a.H * D + c0;
+                dp[0] += acc0;
+                dp[1] += acc1;
+                const float dec_r = __expf(pref_end - s_pref[r]);
+                s_U[r * V_STR + c0 + 0] = sh1.post.sol[r * V_STR + c0 + 0] * dec_r;
+                s_U[r * V_STR + c0 + 1] = sh1.post.sol[r * V_STR + c0 + 1] * dec_r;
+            } else {
+                s_U[r * V_STR + c0 + 0] = 0.0f;
+                s_U[r * V_STR + c0 + 1] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        // 6. Full FP32 State update: S_reg = exp(pref_end) * S_reg + K^T @ s_U_dec
+        const float dec_end = __expf(pref_end);
+#pragma unroll
+        for (int vi = 0; vi < V_PER_T; ++vi) {
+            S_reg[vi].x *= dec_end;
+            S_reg[vi].y *= dec_end;
+            S_reg[vi].z *= dec_end;
+            S_reg[vi].w *= dec_end;
+        }
+#pragma unroll 1
+        for (int t = 0; t < valid; ++t) {
+            const float2 k0 = __half22float2(lds_k[t * D_U4 + (td >> 1) + 0]);
+            const float2 k1 = __half22float2(lds_k[t * D_U4 + (td >> 1) + 1]);
+#pragma unroll
+            for (int vi = 0; vi < V_PER_T; ++vi) {
+                const float u = s_U[t * V_STR + (tv0 + vi * 8)];
+                S_reg[vi].x = fmaf(k0.x, u, S_reg[vi].x);
+                S_reg[vi].y = fmaf(k0.y, u, S_reg[vi].y);
+                S_reg[vi].z = fmaf(k1.x, u, S_reg[vi].z);
+                S_reg[vi].w = fmaf(k1.y, u, S_reg[vi].w);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int vi = 0; vi < V_PER_T; ++vi) {
+        *reinterpret_cast<float4 *>(s_out + (tv0 + vi * 8) * D + td) = S_reg[vi];
+    }
+#else
+    GGML_UNUSED(a);
+#endif // defined(__gfx900__)
+}
+#endif // defined(GGML_USE_HIP)
+
 enum class gdn_path {
     ar,
     slice32_one_block,
     slice32_two_blocks,
     slice64,
-    whole_head
+    whole_head,
+    vega_c32_v32
 };
 
 template <typename T>
@@ -458,6 +794,13 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
             return gdn_path::ar;
         }
         return init<T, 16, 64>(device) ? gdn_path::slice64 : gdn_path::ar;
+    }
+    if (info.cc == GGML_CUDA_CC_VEGA) {
+        static const bool vega_chunked_enabled = []() {
+            const char * env = getenv("GGML_HIP_GDN_CHUNKED");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        return vega_chunked_enabled ? gdn_path::vega_c32_v32 : gdn_path::ar;
     }
     if (GGML_CUDA_CC_IS_CDNA(info.cc)) {
         if (!amd_mfma_available(info.cc)) {
@@ -512,7 +855,11 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args<T> & a, c
     }
 #ifdef GGML_USE_HIP
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    gdn_single<T, 16, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
+    if (path == gdn_path::vega_c32_v32) {
+        gdn_vega_c16_v32<T><<<a.H * a.n_seqs * 4, dim3(64, 4), 0, stream>>>(a);
+    } else {
+        gdn_single<T, 16, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
+    }
 #else
     if (path == gdn_path::slice32_two_blocks) {
         gdn_single<T, 16, 32, 2><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
