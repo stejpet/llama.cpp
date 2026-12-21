@@ -22,6 +22,38 @@ static __device__ __forceinline__ uint32_t mmq_half2_to_u32(const half2 h) {
     return v.u32;
 }
 
+static __device__ __forceinline__ uint64_t mmq_saddr_base(const void * p) {
+    const uint64_t u  = reinterpret_cast<uintptr_t>(p);
+    const uint32_t lo = (uint32_t) __builtin_amdgcn_readfirstlane((int) (uint32_t) (u & 0xFFFFFFFFull));
+    const uint32_t hi = (uint32_t) __builtin_amdgcn_readfirstlane((int) (uint32_t) (u >> 32));
+    return ((uint64_t) hi << 32) | (uint64_t) lo;
+}
+
+static __device__ __forceinline__ uint32_t mmq_saddr_u32(uint64_t s_base, uint32_t v_off) {
+    uint32_t res;
+    asm volatile("global_load_dword %0, %1, %2" : "=v"(res) : "v"(v_off), "s"(s_base) : "memory");
+    return res;
+}
+
+template <int OFF>
+static __device__ __forceinline__ uint32_t mmq_saddr_u32_off(uint64_t s_base, uint32_t v_off) {
+    uint32_t res;
+    asm volatile("global_load_dword %0, %1, %2 offset:%3" : "=v"(res) : "v"(v_off), "s"(s_base), "i"(OFF) : "memory");
+    return res;
+}
+
+static __device__ __forceinline__ uint32_t mmq_saddr_u16(uint64_t s_base, uint32_t v_off) {
+    uint32_t res;
+    asm volatile("global_load_ushort %0, %1, %2" : "=v"(res) : "v"(v_off), "s"(s_base) : "memory");
+    return res;
+}
+
+static __device__ __forceinline__ void mmq_vmcnt0() {
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+}
+
 template <int J, bool fallback, bool is_soa = false>
 static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
@@ -31,10 +63,6 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
     constexpr int nwarps = 4;
     constexpr int ncols_per_warp = J / nwarps;
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int); // 36 ints
-    // Half-K (64 elems = 16 uint2s) sub-tile layout with stride=65 uint2s (520 B = 130 banks):
-    // - 0 LDS bank conflicts on BOTH ds_write_b64 (t=0..15) and ds_read_b64 (i_lane=0..63)!
-    // - tile_x_u2: 16 * 65 * 8 = 8,320 B (exact 16B multiple for tile_y alignment!)
-    // - tile_y:    J * 32 * 4 = 2,048 B (J=16) .. 4,096 B (J=32) -> total <= 12.5 KiB (5-6 WGs/CU!)
     constexpr int X_STRIDE = 65;
     constexpr int K2_Y = 32; // 32 half2s = 64 elements per sub-tile
     constexpr int K4_Y = 8;  // 8 uint4s = 64 elements per sub-tile
@@ -51,7 +79,6 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
     const half2 bias_q6 = __float2half2_rn(-1056.0f);
     const half2 bias_q8 = __float2half2_rn(-1152.0f);
 
-    // Vega 10 SADDR addressing: compile-time AoS vs 4-plane SoA -> 0 extra VGPRs, 0 spills!
     const uint32_t stride_row_x_u = (uint32_t) __builtin_amdgcn_readfirstlane(stride_row_x);
     const uint32_t row_stride_bytes = stride_row_x_u * (uint32_t) sizeof(block_q6_K);
     const int offset_x_u  = __builtin_amdgcn_readfirstlane(offset_x);
@@ -61,6 +88,289 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
     const int tile_imax_u = __builtin_amdgcn_readfirstlane(tile_x_i_max);
     const uint32_t soa_u  = (uint32_t) __builtin_amdgcn_readfirstlane(soa_n_blks_exp);
 
+    if constexpr (is_soa && !fallback && (J == 8 || J == 16 || J == 24 || J == 32)) {
+        // Vega 10 SADDR + DPP (quad_perm d/scales + row_shl/shr qh) + FMA-overlapped prefetch:
+        // Cuts VMEM loads per kb0 from 44 -> 25 (-43%), eliminates all ubyte loads, and overlaps
+        // Y(sub=1), ql(h=1)+Y(h=1,sub=0), and Y(h=1,sub=1) 100% with v_pk_fma_f16 loops.
+        const uint64_t x_s      = mmq_saddr_base(x);
+        const uint64_t y_s      = mmq_saddr_base(y);
+        const uint64_t x_ql_s0  = x_s + ((uint64_t) (uint32_t) offset_x_u << 7);
+        const uint64_t x_qh_s0  = x_s + ((uint64_t) soa_u << 7) + ((uint64_t) (uint32_t) offset_x_u << 6);
+        const uint64_t x_sc_s0  = x_s + (uint64_t) soa_u * 192ull + ((uint64_t) (uint32_t) offset_x_u << 4);
+        const uint64_t x_d_s0   = x_s + (uint64_t) soa_u * 208ull + ((uint64_t) (uint32_t) offset_x_u << 1);
+        const uint64_t st_ql    = (uint64_t) stride_row_x_u << 11; // 16 rows * 128 B
+        const uint64_t st_qh    = (uint64_t) stride_row_x_u << 10; // 16 rows *  64 B
+        const uint64_t st_sc    = (uint64_t) stride_row_x_u << 8;  // 16 rows *  16 B
+        const uint64_t y_h_step = (uint64_t) ncols_y_u * (uint64_t) (sz * 4);
+
+        const uint32_t row_blk_v   = (uint32_t) row0 * stride_row_x_u;
+        const uint32_t v_d_q_off   = ((uint32_t) (row0 + ((t & 3) << 4)) * stride_row_x_u) << 1;
+        const uint32_t v_ql_off    = (row_blk_v << 7) + (uint32_t) (t << 2);
+        const uint32_t v_qh_off    = (row_blk_v << 6) + (uint32_t) (t << 2);
+        const uint32_t v_sc_q_off  = (row_blk_v << 4) + (uint32_t) ((t & 3) << 2);
+        const uint32_t sc_b        = (uint32_t) (t >> 2);
+        const uint32_t sc_perm_sel = sc_b | ((sc_b + 4u) << 8);
+
+        const int y_j0 = (J == 8) ? ((tid & 127) >> 4) : (tid >> 4);
+        const int y_lk = tid & 15;
+        const uint32_t v_y_d8_0 = (uint32_t) (y_j0 * sz + (y_lk >> 3)) * 4u;
+        const uint32_t v_y_q_0  = (uint32_t) (y_j0 * sz + 4 + y_lk) * 4u;
+        const int y_j1 = (J == 24) ? (16 + ((tid & 127) >> 4)) : (16 + (tid >> 4));
+        const uint32_t v_y_d8_1 = (uint32_t) (y_j1 * sz + (y_lk >> 3)) * 4u;
+        const uint32_t v_y_q_1  = (uint32_t) (y_j1 * sz + 4 + y_lk) * 4u;
+
+        const uint4 * tile_y_u4 = reinterpret_cast<const uint4 *>(tile_y);
+
+        auto unpack_x_sub = [&](const int sub_c, const half2 d01, const half2 d23,
+                                const uint32_t sc_w0, const uint32_t sc_w1,
+                                const uint32_t sc_w2, const uint32_t sc_w3,
+                                const int ql0, const int ql1, const int ql2, const int ql3,
+                                const int qh0, const int qh1, const int qh2, const int qh3) __attribute__((always_inline)) {
+            const uint32_t p01 = __builtin_amdgcn_perm(sc_w1, sc_w0, sc_perm_sel) ^ 0x00008080u;
+            const uint32_t p23 = __builtin_amdgcn_perm(sc_w3, sc_w2, sc_perm_sel) ^ 0x00008080u;
+            const half2 sc_p0 = __hmul2(d01, __hadd2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, p01, 0x05010500u)), bias_q8));
+            const half2 sc_p1 = __hmul2(d23, __hadd2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, p23, 0x05010500u)), bias_q8));
+
+            const int qls[4] = { ql0, ql1, ql2, ql3 };
+            const int qhs[4] = { qh0, qh1, qh2, qh3 };
+#pragma unroll
+            for (int iter = 0; iter < 4; ++iter) {
+                const int ql = qls[iter];
+                const int qh = qhs[iter];
+                const uint32_t q_u = (sub_c == 0)
+                    ? (((uint32_t)(ql & 0x0F0F0F0F)) | (((uint32_t)((qh >> sh) << 4)) & 0x30303030u))
+                    : (((uint32_t)((ql >> 4) & 0x0F0F0F0F)) | (((uint32_t)(qh >> sh)) & 0x30303030u));
+                const half2 sc_p = (iter < 2) ? sc_p0 : sc_p1;
+                const half2 s  = ((iter & 1) == 0) ? __low2half2(sc_p) : __high2half2(sc_p);
+                const half2 bs = __hmul2(bias_q6, s);
+                const half2 h01 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, q_u, 0x05010500u)), s, bs);
+                const half2 h23 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, q_u, 0x05030502u)), s, bs);
+                tile_x_u2[t * X_STRIDE + (iter * 16 + row0)] = make_uint2(mmq_half2_to_u32(h01), mmq_half2_to_u32(h23));
+            }
+        };
+
+        auto unpack_y = [&](const uint32_t yd0, const uint32_t yq0, const uint32_t yd1, const uint32_t yq1) __attribute__((always_inline)) {
+            if constexpr (J == 8) {
+                if (tid < 128) {
+                    const half2 d8 = __float2half2_rn(__int_as_float((int) yd0));
+                    const half2 by = __hmul2(bias_q8, d8);
+                    const uint32_t u = yq0 ^ 0x80808080u;
+                    const half2 hy01 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, u, 0x05010500u)), d8, by);
+                    const half2 hy23 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, u, 0x05030502u)), d8, by);
+                    reinterpret_cast<uint2 *>(tile_y + y_j0 * K2_Y)[y_lk] = make_uint2(mmq_half2_to_u32(hy01), mmq_half2_to_u32(hy23));
+                }
+            } else {
+                {
+                    const half2 d8 = __float2half2_rn(__int_as_float((int) yd0));
+                    const half2 by = __hmul2(bias_q8, d8);
+                    const uint32_t u = yq0 ^ 0x80808080u;
+                    const half2 hy01 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, u, 0x05010500u)), d8, by);
+                    const half2 hy23 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, u, 0x05030502u)), d8, by);
+                    reinterpret_cast<uint2 *>(tile_y + y_j0 * K2_Y)[y_lk] = make_uint2(mmq_half2_to_u32(hy01), mmq_half2_to_u32(hy23));
+                }
+                if constexpr (J == 32) {
+                    const half2 d8 = __float2half2_rn(__int_as_float((int) yd1));
+                    const half2 by = __hmul2(bias_q8, d8);
+                    const uint32_t u = yq1 ^ 0x80808080u;
+                    const half2 hy01 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, u, 0x05010500u)), d8, by);
+                    const half2 hy23 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, u, 0x05030502u)), d8, by);
+                    reinterpret_cast<uint2 *>(tile_y + y_j1 * K2_Y)[y_lk] = make_uint2(mmq_half2_to_u32(hy01), mmq_half2_to_u32(hy23));
+                } else if constexpr (J == 24) {
+                    if (tid < 128) {
+                        const half2 d8 = __float2half2_rn(__int_as_float((int) yd1));
+                        const half2 by = __hmul2(bias_q8, d8);
+                        const uint32_t u = yq1 ^ 0x80808080u;
+                        const half2 hy01 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, u, 0x05010500u)), d8, by);
+                        const half2 hy23 = __hfma2(mmq_u32_to_half2(__builtin_amdgcn_perm(0x64006400u, u, 0x05030502u)), d8, by);
+                        reinterpret_cast<uint2 *>(tile_y + y_j1 * K2_Y)[y_lk] = make_uint2(mmq_half2_to_u32(hy01), mmq_half2_to_u32(hy23));
+                    }
+                }
+            }
+        };
+
+        auto fma_sub = [&](half2 * acc) __attribute__((always_inline)) {
+            __syncthreads();
+#pragma unroll 2
+            for (int k4 = 0; k4 < K4_Y; ++k4) {
+                const uint2 x01 = tile_x_u2[(2 * k4 + 0) * X_STRIDE + i_lane];
+                const uint2 x23 = tile_x_u2[(2 * k4 + 1) * X_STRIDE + i_lane];
+                const half2 x0 = mmq_u32_to_half2(x01.x);
+                const half2 x1 = mmq_u32_to_half2(x01.y);
+                const half2 x2 = mmq_u32_to_half2(x23.x);
+                const half2 x3 = mmq_u32_to_half2(x23.y);
+#pragma unroll
+                for (int c = 0; c < ncols_per_warp; c += 2) {
+                    const uint4 yv0 = tile_y_u4[(c * nwarps + threadIdx.y) * K4_Y + k4];
+                    if constexpr (ncols_per_warp >= 2) {
+                        if (c + 1 < ncols_per_warp) {
+                            const uint4 yv1 = tile_y_u4[((c + 1) * nwarps + threadIdx.y) * K4_Y + k4];
+                            acc[c]     = __hfma2(x0, mmq_u32_to_half2(yv0.x), acc[c]);
+                            acc[c + 1] = __hfma2(x0, mmq_u32_to_half2(yv1.x), acc[c + 1]);
+                            acc[c]     = __hfma2(x1, mmq_u32_to_half2(yv0.y), acc[c]);
+                            acc[c + 1] = __hfma2(x1, mmq_u32_to_half2(yv1.y), acc[c + 1]);
+                            acc[c]     = __hfma2(x2, mmq_u32_to_half2(yv0.z), acc[c]);
+                            acc[c + 1] = __hfma2(x2, mmq_u32_to_half2(yv1.z), acc[c + 1]);
+                            acc[c]     = __hfma2(x3, mmq_u32_to_half2(yv0.w), acc[c]);
+                            acc[c + 1] = __hfma2(x3, mmq_u32_to_half2(yv1.w), acc[c + 1]);
+                        } else {
+                            acc[c] = __hfma2(x0, mmq_u32_to_half2(yv0.x), acc[c]);
+                            acc[c] = __hfma2(x1, mmq_u32_to_half2(yv0.y), acc[c]);
+                            acc[c] = __hfma2(x2, mmq_u32_to_half2(yv0.z), acc[c]);
+                            acc[c] = __hfma2(x3, mmq_u32_to_half2(yv0.w), acc[c]);
+                        }
+                    } else {
+                        acc[c] = __hfma2(x0, mmq_u32_to_half2(yv0.x), acc[c]);
+                        acc[c] = __hfma2(x1, mmq_u32_to_half2(yv0.y), acc[c]);
+                        acc[c] = __hfma2(x2, mmq_u32_to_half2(yv0.z), acc[c]);
+                        acc[c] = __hfma2(x3, mmq_u32_to_half2(yv0.w), acc[c]);
+                    }
+                }
+            }
+            __syncthreads();
+        };
+
+#pragma unroll 1
+        for (int kb0 = kb0_start_u; kb0 < kb0_stop_u; ++kb0) {
+            const uint32_t ku   = (uint32_t) kb0;
+            const uint64_t sd   = x_d_s0  + ((uint64_t) ku << 1);
+            const uint64_t s_ql = x_ql_s0 + ((uint64_t) ku << 7);
+            const uint64_t s_qh = x_qh_s0 + ((uint64_t) ku << 6);
+            const uint64_t s_sc = x_sc_s0 + ((uint64_t) ku << 4);
+            const uint64_t s_y0 = y_s + (uint64_t) (kb0 * 2) * y_h_step;
+            const uint64_t s_y1 = s_y0 + y_h_step;
+
+            // Burst 0: load d(1), sc_all(4), qh_all(4), ql_h0(4), Y(h=0,sub=0)(2 or 4)
+            const uint32_t d_q = mmq_saddr_u16(sd, v_d_q_off);
+            uint32_t sc_all[4];
+            int qh_all[4], ql_h0[4];
+#pragma unroll
+            for (int iter = 0; iter < 4; ++iter) {
+                sc_all[iter] = mmq_saddr_u32(s_sc + (uint64_t) iter * st_sc, v_sc_q_off);
+                qh_all[iter] = (int) mmq_saddr_u32(s_qh + (uint64_t) iter * st_qh, v_qh_off);
+                ql_h0[iter]  = (int) mmq_saddr_u32(s_ql + (uint64_t) iter * st_ql, v_ql_off);
+            }
+            const uint32_t yd0_00 = mmq_saddr_u32(s_y0, v_y_d8_0);
+            const uint32_t yq0_00 = mmq_saddr_u32(s_y0, v_y_q_0);
+            uint32_t yd1_00 = 0u, yq1_00 = 0u;
+            if constexpr (J == 24 || J == 32) {
+                yd1_00 = mmq_saddr_u32(s_y0, v_y_d8_1);
+                yq1_00 = mmq_saddr_u32(s_y0, v_y_q_1);
+            }
+            mmq_vmcnt0();
+
+            const uint32_t d0 = __builtin_amdgcn_mov_dpp(d_q, 0x00, 0xf, 0xf, true);
+            const uint32_t d1 = __builtin_amdgcn_mov_dpp(d_q, 0x55, 0xf, 0xf, true);
+            const uint32_t d2 = __builtin_amdgcn_mov_dpp(d_q, 0xAA, 0xf, 0xf, true);
+            const uint32_t d3 = __builtin_amdgcn_mov_dpp(d_q, 0xFF, 0xf, 0xf, true);
+            const half2 d_h2_01 = mmq_u32_to_half2(d0 | (d1 << 16));
+            const half2 d_h2_23 = mmq_u32_to_half2(d2 | (d3 << 16));
+
+            // ===== h = 0 =====
+            half2 acc[ncols_per_warp];
+#pragma unroll
+            for (int c = 0; c < ncols_per_warp; ++c) { acc[c] = __float2half2_rn(0.0f); }
+
+            // h=0, sub=0: row_shr:8 (0x118) copies qh lanes 0..7 -> 8..15 while preserving 0..7
+            const int qh0_0 = __builtin_amdgcn_update_dpp(qh_all[0], qh_all[0], 0x118, 0xf, 0xf, false);
+            const int qh0_1 = __builtin_amdgcn_update_dpp(qh_all[1], qh_all[1], 0x118, 0xf, 0xf, false);
+            const int qh0_2 = __builtin_amdgcn_update_dpp(qh_all[2], qh_all[2], 0x118, 0xf, 0xf, false);
+            const int qh0_3 = __builtin_amdgcn_update_dpp(qh_all[3], qh_all[3], 0x118, 0xf, 0xf, false);
+            unpack_x_sub(0, d_h2_01, d_h2_23,
+                __builtin_amdgcn_mov_dpp(sc_all[0], 0x00, 0xf, 0xf, true),
+                __builtin_amdgcn_mov_dpp(sc_all[1], 0x00, 0xf, 0xf, true),
+                __builtin_amdgcn_mov_dpp(sc_all[2], 0x00, 0xf, 0xf, true),
+                __builtin_amdgcn_mov_dpp(sc_all[3], 0x00, 0xf, 0xf, true),
+                ql_h0[0], ql_h0[1], ql_h0[2], ql_h0[3], qh0_0, qh0_1, qh0_2, qh0_3);
+            unpack_y(yd0_00, yq0_00, yd1_00, yq1_00);
+
+            // Prefetch Y(h=0, sub=1) overlapped with (h=0, sub=0) FMA!
+            __builtin_amdgcn_sched_barrier(0);
+            const uint32_t yd0_01 = mmq_saddr_u32_off<8>(s_y0, v_y_d8_0);
+            const uint32_t yq0_01 = mmq_saddr_u32_off<64>(s_y0, v_y_q_0);
+            uint32_t yd1_01 = 0u, yq1_01 = 0u;
+            if constexpr (J == 24 || J == 32) {
+                yd1_01 = mmq_saddr_u32_off<8>(s_y0, v_y_d8_1);
+                yq1_01 = mmq_saddr_u32_off<64>(s_y0, v_y_q_1);
+            }
+            fma_sub(acc);
+            mmq_vmcnt0();
+
+            // h=0, sub=1
+            unpack_x_sub(1, d_h2_01, d_h2_23,
+                __builtin_amdgcn_mov_dpp(sc_all[0], 0x55, 0xf, 0xf, true),
+                __builtin_amdgcn_mov_dpp(sc_all[1], 0x55, 0xf, 0xf, true),
+                __builtin_amdgcn_mov_dpp(sc_all[2], 0x55, 0xf, 0xf, true),
+                __builtin_amdgcn_mov_dpp(sc_all[3], 0x55, 0xf, 0xf, true),
+                ql_h0[0], ql_h0[1], ql_h0[2], ql_h0[3], qh0_0, qh0_1, qh0_2, qh0_3);
+            unpack_y(yd0_01, yq0_01, yd1_01, yq1_01);
+
+            // Prefetch ql(h=1) + Y(h=1, sub=0) overlapped with (h=0, sub=1) FMA!
+            __builtin_amdgcn_sched_barrier(0);
+            int ql_h1[4];
+            const uint64_t s_ql1 = s_ql + 64ull;
+#pragma unroll
+            for (int iter = 0; iter < 4; ++iter) {
+                ql_h1[iter] = (int) mmq_saddr_u32(s_ql1 + (uint64_t) iter * st_ql, v_ql_off);
+            }
+            const uint32_t yd0_10 = mmq_saddr_u32(s_y1, v_y_d8_0);
+            const uint32_t yq0_10 = mmq_saddr_u32(s_y1, v_y_q_0);
+            uint32_t yd1_10 = 0u, yq1_10 = 0u;
+            if constexpr (J == 24 || J == 32) {
+                yd1_10 = mmq_saddr_u32(s_y1, v_y_d8_1);
+                yq1_10 = mmq_saddr_u32(s_y1, v_y_q_1);
+            }
+            fma_sub(acc);
+#pragma unroll
+            for (int c = 0; c < ncols_per_warp; ++c) {
+                ggml_gfx900_acc_half2_f32<1>(sum[c], acc[c]);
+                acc[c] = __float2half2_rn(0.0f);
+            }
+            mmq_vmcnt0();
+
+            // ===== h = 1 =====
+            // h=1, sub=0: row_shl:8 (0x108) copies qh lanes 8..15 -> 0..7 while preserving 8..15
+            const int qh1_0 = __builtin_amdgcn_update_dpp(qh_all[0], qh_all[0], 0x108, 0xf, 0xf, false);
+            const int qh1_1 = __builtin_amdgcn_update_dpp(qh_all[1], qh_all[1], 0x108, 0xf, 0xf, false);
+            const int qh1_2 = __builtin_amdgcn_update_dpp(qh_all[2], qh_all[2], 0x108, 0xf, 0xf, false);
+            const int qh1_3 = __builtin_amdgcn_update_dpp(qh_all[3], qh_all[3], 0x108, 0xf, 0xf, false);
+            unpack_x_sub(0, d_h2_01, d_h2_23,
+                __builtin_amdgcn_mov_dpp(sc_all[0], 0xAA, 0xf, 0xf, true),
+                __builtin_amdgcn_mov_dpp(sc_all[1], 0xAA, 0xf, 0xf, true),
+                __builtin_amdgcn_mov_dpp(sc_all[2], 0xAA, 0xf, 0xf, true),
+                __builtin_amdgcn_mov_dpp(sc_all[3], 0xAA, 0xf, 0xf, true),
+                ql_h1[0], ql_h1[1], ql_h1[2], ql_h1[3], qh1_0, qh1_1, qh1_2, qh1_3);
+            unpack_y(yd0_10, yq0_10, yd1_10, yq1_10);
+
+            // Prefetch Y(h=1, sub=1) overlapped with (h=1, sub=0) FMA!
+            __builtin_amdgcn_sched_barrier(0);
+            const uint32_t yd0_11 = mmq_saddr_u32_off<8>(s_y1, v_y_d8_0);
+            const uint32_t yq0_11 = mmq_saddr_u32_off<64>(s_y1, v_y_q_0);
+            uint32_t yd1_11 = 0u, yq1_11 = 0u;
+            if constexpr (J == 24 || J == 32) {
+                yd1_11 = mmq_saddr_u32_off<8>(s_y1, v_y_d8_1);
+                yq1_11 = mmq_saddr_u32_off<64>(s_y1, v_y_q_1);
+            }
+            fma_sub(acc);
+            mmq_vmcnt0();
+
+            // h=1, sub=1
+            unpack_x_sub(1, d_h2_01, d_h2_23,
+                __builtin_amdgcn_mov_dpp(sc_all[0], 0xFF, 0xf, 0xf, true),
+                __builtin_amdgcn_mov_dpp(sc_all[1], 0xFF, 0xf, 0xf, true),
+                __builtin_amdgcn_mov_dpp(sc_all[2], 0xFF, 0xf, 0xf, true),
+                __builtin_amdgcn_mov_dpp(sc_all[3], 0xFF, 0xf, 0xf, true),
+                ql_h1[0], ql_h1[1], ql_h1[2], ql_h1[3], qh1_0, qh1_1, qh1_2, qh1_3);
+            unpack_y(yd0_11, yq0_11, yd1_11, yq1_11);
+            fma_sub(acc);
+#pragma unroll
+            for (int c = 0; c < ncols_per_warp; ++c) {
+                ggml_gfx900_acc_half2_f32<1>(sum[c], acc[c]);
+            }
+        }
+        return;
+    }
+
+    // Fallback / AoS / J>=40 path (unchanged baseline)
     for (int kb0 = kb0_start_u; kb0 < kb0_stop_u; ++kb0) {
         const uint32_t blk0 = (uint32_t) (offset_x_u + kb0);
         const char * x_kb0  = is_soa ? x : (x + (size_t) blk0 * sizeof(block_q6_K));

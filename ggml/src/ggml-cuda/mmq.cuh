@@ -701,9 +701,15 @@ static __global__ void mul_mat_q(
 
         if (ids_dst) {
             const ggml_cuda_mm_id_tile_spec tsj = tile_spec[jt];
+#if defined(__gfx900__)
+            zt       = __builtin_amdgcn_readfirstlane(tsj.expert);
+            col_low  = __builtin_amdgcn_readfirstlane(tsj.col_low);
+            col_high = __builtin_amdgcn_readfirstlane(tsj.col_high);
+#else
             zt       = tsj.expert;
             col_low  = tsj.col_low;
             col_high = tsj.col_high;
+#endif
 
             offset_y       = 0;
             offset_y_scale = 0;
