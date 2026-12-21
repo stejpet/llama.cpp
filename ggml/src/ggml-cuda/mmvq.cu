@@ -2211,6 +2211,75 @@ static __global__ void mul_mat_vec_q8_0_gcn_vpk_i4_stream_y_wave64(
 // High-throughput rpb=2 paired-vy single-pass VOP3P int4 Q8_0 MMVQ for N=5..8 (K>=2048, M>=2048):
 // 2 rows/block halves workgroup count, halves vy loads, halves __syncthreads(), and loads vy in pairs
 // alongside vx[0..1] to saturate Vega 10 HBM2 (~370 GB/s on lm_head & ssm_in) with 0 spills!
+
+// Dedicated zero-dead-lane Vega 10 VOP3P Q8_0 MMVQ for K=512, N=5..8 (e.g. ffn_down_shexp [2048, 512]):
+// 32 lanes/row = 16 Q8_0 blocks * 2 lanes/block -> 2 rows/wave64, 4 waves/block = 8 rows/block, 100% active lanes, 0 LDS!
+template <int ncols_dst>
+__launch_bounds__(256, 2)
+static __global__ void mul_mat_vec_q8_0_k512_vpk_wave64(
+        const void * __restrict__ vx_ptr,
+        const block_q8_1 * __restrict__ vy,
+        float * __restrict__ dst,
+        const uint32_t nrows_x,
+        const uint32_t stride_row_x,
+        const uint32_t stride_col_y,
+        const uint32_t stride_col_dst) {
+    const int lane     = threadIdx.x;
+    const int wid      = threadIdx.y;
+    const int sub_id   = lane >> 5;   // 0 or 1 (2 rows per wave64)
+    const int sub_lane = lane & 31;   // 0..31 (16 blocks * 2 halves)
+    const uint32_t row = (uint32_t) ((blockIdx.x * 4u + (uint32_t) wid) * 2u + (uint32_t) sub_id);
+    if (row >= nrows_x) {
+        return;
+    }
+
+    const uint32_t kbx  = (uint32_t) (sub_lane >> 1);
+    const uint32_t qoff = (uint32_t) (sub_lane & 1) << 4;
+    const uint32_t off_xd = kbx * (uint32_t) sizeof(block_q8_0);
+    const uint32_t off_xq = off_xd + 2u + qoff;
+    const uint32_t off_yd = kbx * (uint32_t) sizeof(block_q8_1);
+    const uint32_t off_yq = off_yd + 4u + qoff;
+
+    const char * base_x = reinterpret_cast<const char *>(vx_ptr) + (size_t) row * (size_t) stride_row_x * sizeof(block_q8_0);
+    const int4 vx_q     = *reinterpret_cast<const int4 *>(base_x + off_xq);
+    const uint16_t vx_d = *reinterpret_cast<const uint16_t *>(base_x + off_xd);
+    const float d0      = __half2float(*reinterpret_cast<const __half *>(&vx_d));
+
+    const char * base_y0 = reinterpret_cast<const char *>(vy);
+    const size_t col_y_bytes = (size_t) stride_col_y * sizeof(block_q8_1);
+
+    // Pre-unpack X once across all N columns!
+    uint32_t xe0, xo0, xe1, xo1, xe2, xo2, xe3, xo3;
+    q8_unpack_i8x4_to_i16x2((uint32_t) vx_q.x, xe0, xo0);
+    q8_unpack_i8x4_to_i16x2((uint32_t) vx_q.y, xe1, xo1);
+    q8_unpack_i8x4_to_i16x2((uint32_t) vx_q.z, xe2, xo2);
+    q8_unpack_i8x4_to_i16x2((uint32_t) vx_q.w, xe3, xo3);
+
+    float tmp[ncols_dst];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const char * py = base_y0 + (size_t) j * col_y_bytes;
+        const int4 vy_q     = *reinterpret_cast<const int4 *>(py + off_yq);
+        const uint16_t vy_d = *reinterpret_cast<const uint16_t *>(py + off_yd);
+        uint32_t ye, yo;
+        int acc = 0;
+        q8_unpack_i8x4_to_i16x2((uint32_t) vy_q.x, ye, yo); acc = q8_dot_vpk_acc(xe0, xo0, ye, yo, acc);
+        q8_unpack_i8x4_to_i16x2((uint32_t) vy_q.y, ye, yo); acc = q8_dot_vpk_acc(xe1, xo1, ye, yo, acc);
+        q8_unpack_i8x4_to_i16x2((uint32_t) vy_q.z, ye, yo); acc = q8_dot_vpk_acc(xe2, xo2, ye, yo, acc);
+        q8_unpack_i8x4_to_i16x2((uint32_t) vy_q.w, ye, yo); acc = q8_dot_vpk_acc(xe3, xo3, ye, yo, acc);
+        const float d8 = __half2float(*reinterpret_cast<const __half *>(&vy_d));
+        tmp[j] = (d0 * d8) * (float) acc;
+    }
+
+    warp_reduce_sum_interleaved<32, ncols_dst>(tmp);
+    if (sub_lane == 0) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            dst[(size_t) j * stride_col_dst + row] = tmp[j];
+        }
+    }
+}
+
 template <int ncols_dst>
 __launch_bounds__(128, 4)
 static __global__ void mul_mat_vec_q8_0_gcn_vpk_i4_rpb2_stream_y_wave64(
@@ -2421,6 +2490,23 @@ static bool try_launch_q8_0_gcn_saddr_wave64(
             case 6: mul_mat_vec_q8_0_gcn_vpk_i4_rpb2_stream_y_wave64<6><<<gdims_r2, bdims_r2, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst); break;
             case 7: mul_mat_vec_q8_0_gcn_vpk_i4_rpb2_stream_y_wave64<7><<<gdims_r2, bdims_r2, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst); break;
             case 8: mul_mat_vec_q8_0_gcn_vpk_i4_rpb2_stream_y_wave64<8><<<gdims_r2, bdims_r2, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst); break;
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+
+    static const bool opt_k512 = []() {
+        const char * e = getenv("GGML_HIP_N6_DENSE_OPT");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    if (enable_vpk && opt_k512 && !has_gate_swiglu && ncols_dst >= 5 && ncols_dst <= 8 && ncols_x == 512) {
+        const dim3 gdims_k512(((uint32_t) nrows_x + 7u) / 8u, 1, 1);
+        const dim3 bdims_k512(64, 4, 1);
+        switch (ncols_dst) {
+            case 5: mul_mat_vec_q8_0_k512_vpk_wave64<5><<<gdims_k512, bdims_k512, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, nrows_x, stride_row_x, stride_col_y, stride_col_dst); break;
+            case 6: mul_mat_vec_q8_0_k512_vpk_wave64<6><<<gdims_k512, bdims_k512, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, nrows_x, stride_row_x, stride_col_y, stride_col_dst); break;
+            case 7: mul_mat_vec_q8_0_k512_vpk_wave64<7><<<gdims_k512, bdims_k512, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, nrows_x, stride_row_x, stride_col_y, stride_col_dst); break;
+            case 8: mul_mat_vec_q8_0_k512_vpk_wave64<8><<<gdims_k512, bdims_k512, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, nrows_x, stride_row_x, stride_col_y, stride_col_dst); break;
         }
         CUDA_CHECK(cudaGetLastError());
         return true;
@@ -3717,14 +3803,24 @@ static bool try_launch_q8_0_small_k_wave64(
     constexpr int nwarps_y = 4;
     constexpr int rows_per_block = nwarps_y * 4 * 2; // 32
     const dim3 block_dims(64, nwarps_y, 1);
-    const uint32_t ny_chunks = (ncols_dst <= 4) ? 1u : 2u;
+    static const bool opt_n6 = []() {
+        const char * e = getenv("GGML_HIP_N6_DENSE_OPT");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    const uint32_t ny_chunks = (ncols_dst <= (opt_n6 ? 6 : 4)) ? 1u : 2u;
     const dim3 grid_dims((ne01 + rows_per_block - 1) / rows_per_block, ny_chunks, 1);
     switch (ncols_dst) {
         case 1: mul_mat_vec_q8_0_small_k256_coalesced_wave64<1, nwarps_y><<<grid_dims, block_dims, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, ne01, stride_row_x, stride_col_y, stride_col_dst, (uint32_t) ncols_dst); break;
         case 2: mul_mat_vec_q8_0_small_k256_coalesced_wave64<2, nwarps_y><<<grid_dims, block_dims, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, ne01, stride_row_x, stride_col_y, stride_col_dst, (uint32_t) ncols_dst); break;
-        case 3:
+        case 3: mul_mat_vec_q8_0_small_k256_coalesced_wave64<3, nwarps_y><<<grid_dims, block_dims, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, ne01, stride_row_x, stride_col_y, stride_col_dst, (uint32_t) ncols_dst); break;
         case 5:
-        case 6: mul_mat_vec_q8_0_small_k256_coalesced_wave64<3, nwarps_y><<<grid_dims, block_dims, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, ne01, stride_row_x, stride_col_y, stride_col_dst, (uint32_t) ncols_dst); break;
+            if (opt_n6) mul_mat_vec_q8_0_small_k256_coalesced_wave64<5, nwarps_y><<<grid_dims, block_dims, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, ne01, stride_row_x, stride_col_y, stride_col_dst, (uint32_t) ncols_dst);
+            else        mul_mat_vec_q8_0_small_k256_coalesced_wave64<3, nwarps_y><<<grid_dims, block_dims, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, ne01, stride_row_x, stride_col_y, stride_col_dst, (uint32_t) ncols_dst);
+            break;
+        case 6:
+            if (opt_n6) mul_mat_vec_q8_0_small_k256_coalesced_wave64<6, nwarps_y><<<grid_dims, block_dims, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, ne01, stride_row_x, stride_col_y, stride_col_dst, (uint32_t) ncols_dst);
+            else        mul_mat_vec_q8_0_small_k256_coalesced_wave64<3, nwarps_y><<<grid_dims, block_dims, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, ne01, stride_row_x, stride_col_y, stride_col_dst, (uint32_t) ncols_dst);
+            break;
         case 4:
         case 7:
         case 8: mul_mat_vec_q8_0_small_k256_coalesced_wave64<4, nwarps_y><<<grid_dims, block_dims, 0, stream>>>(vx, (const block_q8_1 *) vy, (float *) dst, ne01, stride_row_x, stride_col_y, stride_col_dst, (uint32_t) ncols_dst); break;
@@ -3928,6 +4024,7 @@ static __global__ void mul_mat_vec_q8_0_gcn_saddr_multi_wave64(
 }
 #endif
 
+
 bool ggml_cuda_mul_mat_vec_q8_0_multi(ggml_backend_cuda_context & ctx, int n_mat, ggml_tensor * const * nodes) {
 #if defined(GGML_USE_HIP)
     static const bool enabled = []() {
@@ -3990,6 +4087,7 @@ bool ggml_cuda_mul_mat_vec_q8_0_multi(ggml_backend_cuda_context & ctx, int n_mat
             <<<dim3(nblks, 1, 1), dim3(128, 1, 1), 0, stream>>>(
                 desc, (const block_q8_1 *) src1_q8_1_d, (uint32_t) ncols_x, total_rows, stride_col_y);
     };
+
     if (n_mat == 2) {
         switch (ncols_dst) {
             case 1: launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{}); break;
@@ -4043,7 +4141,7 @@ void ggml_cuda_mul_mat_vec_q(
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
-        GGML_ASSERT(  ids || dst->ne[1] == 1 || (src0->type == GGML_TYPE_Q8_0 && dst->ne[1] <= 4));
+        GGML_ASSERT(  ids || dst->ne[1] == 1 || (src0->type == GGML_TYPE_Q8_0 && dst->ne[1] <= 8));
         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
         // non-negligible for some models such as gpt-oss-20b
         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);

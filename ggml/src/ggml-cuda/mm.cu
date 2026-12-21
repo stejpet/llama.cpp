@@ -289,7 +289,7 @@ static bool ggml_cuda_mul_mat_q8_0_f32_vega(
         gemm_q8_0_f32_tn_64x64x32_vega<SK><<<grid, 256, 0, stream>>>(
             src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
         reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
-    } else if (M <= 512 && tiles64 <= 32 && K >= 1024 && n_kb >= 16) {
+    } else if (((M <= 512 && tiles64 <= 32) || (N <= 64 && M <= 4096)) && K >= 1024 && n_kb >= 16) {
         constexpr int SK = 4;
         ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
         const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);

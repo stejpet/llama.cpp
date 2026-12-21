@@ -2383,6 +2383,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const char * env = std::getenv("LLAMA_SPEC_MTP_SYNC_DEPTH");
             return !(env != nullptr && env[0] == '0');
         }();
+        static const bool joint_multi_enabled = []() {
+            const char * env = std::getenv("LLAMA_MTP_JOINT_MULTI");
+            return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+        }();
+        static const float joint_p0_thresh = []() {
+            const char * env = std::getenv("LLAMA_MTP_JOINT_P0");
+            return env ? std::strtof(env, nullptr) : 0.78f;
+        }();
+        static const float joint_ema_thresh = []() {
+            const char * env = std::getenv("LLAMA_MTP_JOINT_EMA");
+            return env ? std::strtof(env, nullptr) : 0.74f;
+        }();
+        static const float joint_keep_ratio = []() {
+            const char * env = std::getenv("LLAMA_MTP_JOINT_RATIO");
+            return env ? std::strtof(env, nullptr) : 0.22f;
+        }();
+        const bool use_joint_multi = adaptive_depth && sync_multi_slot && joint_multi_enabled && n_active_draft > 1;
+        std::vector<float> p_cum;
+        std::vector<float> e_base;
+        if (use_joint_multi) {
+            p_cum.assign(n_seq, 1.0f);
+            e_base.assign(n_seq, 1.0f);
+        }
 
         int i = 0;
 
@@ -2414,81 +2437,163 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // whole prefix at the next head. dropped sequences are simply not re-added.
             batch.clear();
 
-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                if (!drafting[seq_id]) {
-                    continue;
+            if (use_joint_multi) {
+                struct cand_t {
+                    llama_seq_id seq_id;
+                    llama_token  id;
+                    float        p_top;
+                    const float * h_row;
+                    const llama_token_data_array * cur_p;
+                };
+                std::vector<cand_t> cands;
+                cands.reserve(n_active_draft);
+                bool all_pass_pmin = true;
+                float sum_gain = 0.0f;
+                float sum_base = 0.0f;
+
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (!drafting[seq_id]) {
+                        continue;
+                    }
+                    auto * smpl = smpls[seq_id].get();
+                    const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                    const float * h_row = (this->params.n_max > 1) ? llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]) : nullptr;
+                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                    const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+                    const float p_top = cur_p->data[0].p;
+                    if (p_top < params.p_min) {
+                        all_pass_pmin = false;
+                    }
+                    sum_gain += p_cum[seq_id] * p_top;
+                    sum_base += e_base[seq_id];
+                    cands.push_back({ seq_id, id, p_top, h_row, cur_p });
                 }
 
-                auto * smpl = smpls[seq_id].get();
-
-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
-                const float * h_row = (this->params.n_max > 1) ? llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]) : nullptr;
-
-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
-
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                    SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                if (!all_pass_pmin || (i > 0 && sum_gain < joint_keep_ratio * sum_base)) {
+                    break;
                 }
 
-                // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
-
-                // only collect very high-confidence draft tokens
-                const float p_top = cur_p->data[0].p;
-                const float p_gate = (adaptive_depth && i > 0) ? std::max(params.p_min, 0.55f) : params.p_min;
-                if (p_top < p_gate) {
-                    drafting[seq_id] = false;
-                    n_drafting--;
-
-                    continue;
+                float sum_p_cum = 0.0f;
+                float sum_ema   = 0.0f;
+                for (const auto & c : cands) {
+                    auto * smpl = smpls[c.seq_id].get();
+                    common_sampler_accept(smpl, c.id, true);
+                    auto & dp = dparams.at(c.seq_id);
+                    dp.result->push_back(c.id);
+                    if (dp.result_q) {
+                        dp.result_q->emplace_back(c.cur_p->data, c.cur_p->data + c.cur_p->size);
+                    }
+                    p_cum[c.seq_id]  *= c.p_top;
+                    e_base[c.seq_id] += p_cum[c.seq_id];
+                    sum_p_cum += p_cum[c.seq_id];
+                    sum_ema   += ema_acc[c.seq_id];
                 }
 
-                common_sampler_accept(smpl, id, true);
-
-                auto & dp = dparams.at(seq_id);
-                auto & result = *dp.result;
-
-                result.push_back(id);
-
-                if (dp.result_q) {
-                    dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                const float mean_p_cum = sum_p_cum / (float) cands.size();
+                const float mean_ema   = sum_ema   / (float) cands.size();
+                if (i + 1 >= params.n_max || mean_p_cum < joint_p0_thresh || mean_ema < joint_ema_thresh) {
+                    break;
                 }
 
-                const int seq_n_max = adaptive_depth ? eff_n_max[seq_id] : params.n_max;
-                if (seq_n_max <= (int) result.size() || (adaptive_depth && p_top < 0.70f)) {
-                    drafting[seq_id] = false;
-                    n_drafting--;
-                    continue;
+                for (const auto & c : cands) {
+                    auto & dp = dparams.at(c.seq_id);
+                    auto & result = *dp.result;
+                    if (chain_heads) {
+                        chain_h[c.seq_id].insert(chain_h[c.seq_id].end(), c.h_row, c.h_row + n_embd);
+                        const int n_rows = (int) result.size() + 1;
+                        for (int t = 0; t < n_rows; ++t) {
+                            const llama_token tok = (t == 0) ? dp.id_last : result[t - 1];
+                            const int32_t idx = batch.add(tok, dp.pos0 + t, c.seq_id, t == n_rows - 1);
+                            batch.set_embd_state(idx, { chain_h[c.seq_id].data() + (size_t) t * n_embd, 1, (size_t) n_embd });
+                            i_last[c.seq_id] = idx;
+                        }
+                    } else if (is_mem_shared) {
+                        const int32_t idx = batch.add(c.id, dp.pos0, c.seq_id, true);
+                        batch.set_embd_state(idx, { c.h_row, 1, (size_t) n_embd });
+                        i_last[c.seq_id] = idx;
+                    } else {
+                        const int32_t idx = batch.add(c.id, dp.pos0 + i + 1, c.seq_id, true);
+                        batch.set_embd_state(idx, { c.h_row, 1, (size_t) n_embd });
+                        i_last[c.seq_id] = idx;
+                    }
                 }
+            } else {
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (!drafting[seq_id]) {
+                        continue;
+                    }
 
-                if (chain_heads) {
-                    // ref: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448031546
-                    chain_h[seq_id].insert(chain_h[seq_id].end(), h_row, h_row + n_embd);
+                    auto * smpl = smpls[seq_id].get();
 
-                    const int n_rows = (int) result.size() + 1; // id_last + tokens drafted so far
-                    for (int t = 0; t < n_rows; ++t) {
-                        const llama_token tok = (t == 0) ? dp.id_last : result[t - 1];
-                        const int32_t idx = batch.add(tok, dp.pos0 + t, seq_id, t == n_rows - 1);
-                        batch.set_embd_state(idx, { chain_h[seq_id].data() + (size_t) t * n_embd, 1, (size_t) n_embd });
+                    const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                    const float * h_row = (this->params.n_max > 1) ? llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]) : nullptr;
+
+                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
+
+                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                        SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                    }
+
+                    // add drafted token for each sequence
+                    const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+
+                    // only collect very high-confidence draft tokens
+                    const float p_top = cur_p->data[0].p;
+                    const float p_gate = (adaptive_depth && i > 0) ? std::max(params.p_min, 0.55f) : params.p_min;
+                    if (p_top < p_gate) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+
+                        continue;
+                    }
+
+                    common_sampler_accept(smpl, id, true);
+
+                    auto & dp = dparams.at(seq_id);
+                    auto & result = *dp.result;
+
+                    result.push_back(id);
+
+                    if (dp.result_q) {
+                        dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                    }
+
+                    const int seq_n_max = adaptive_depth ? eff_n_max[seq_id] : params.n_max;
+                    if (seq_n_max <= (int) result.size() || (adaptive_depth && p_top < 0.70f)) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+                        continue;
+                    }
+
+                    if (chain_heads) {
+                        // ref: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448031546
+                        chain_h[seq_id].insert(chain_h[seq_id].end(), h_row, h_row + n_embd);
+
+                        const int n_rows = (int) result.size() + 1; // id_last + tokens drafted so far
+                        for (int t = 0; t < n_rows; ++t) {
+                            const llama_token tok = (t == 0) ? dp.id_last : result[t - 1];
+                            const int32_t idx = batch.add(tok, dp.pos0 + t, seq_id, t == n_rows - 1);
+                            batch.set_embd_state(idx, { chain_h[seq_id].data() + (size_t) t * n_embd, 1, (size_t) n_embd });
+                            i_last[seq_id] = idx;
+                        }
+                    } else if (is_mem_shared) {
+                        // note: with shared memory (e.g. Gemma4 assistants) we use the same position for all draft tokens
+                        // ref: https://github.com/huggingface/transformers/blob/effde20942e3f82a1b97449f60b3a48c5ff96145/docs/source/en/model_doc/gemma4_assistant.md?plain=1#L36-L37
+                        const int32_t idx = batch.add(id, dp.pos0, seq_id, true);
+                        batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                        i_last[seq_id] = idx;
+                    } else {
+                        const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
+                        batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
                         i_last[seq_id] = idx;
                     }
-                } else if (is_mem_shared) {
-                    // note: with shared memory (e.g. Gemma4 assistants) we use the same position for all draft tokens
-                    // ref: https://github.com/huggingface/transformers/blob/effde20942e3f82a1b97449f60b3a48c5ff96145/docs/source/en/model_doc/gemma4_assistant.md?plain=1#L36-L37
-                    const int32_t idx = batch.add(id, dp.pos0, seq_id, true);
-                    batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
-                    i_last[seq_id] = idx;
-                } else {
-                    const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
-                    batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
-                    i_last[seq_id] = idx;
                 }
-            }
 
-            if (sync_multi_slot && n_active_draft > 1 && n_drafting < n_active_draft) {
-                break;
+                if (sync_multi_slot && n_active_draft > 1 && n_drafting < n_active_draft) {
+                    break;
+                }
             }
 
             if (batch.size() == 0) {

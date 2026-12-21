@@ -173,9 +173,13 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (cc < GGML_CUDA_CC_VOLTA) {
         return false;
     }
-    // support Q8_0 fusion up to ncols_dst = 4 (e.g. MTP speculative verify), ncols_dst = 1 for other types
+    // support Q8_0 fusion up to ncols_dst = 8 (e.g. -np 2 MTP2 verify N=5..8), ncols_dst = 1 for other types
+    static const int q8_fuse_max_n = []() {
+        const char * e = getenv("GGML_HIP_N6_DENSE_OPT");
+        return (e && e[0] == '0' && e[1] == '\0') ? 4 : 8;
+    }();
     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1 &&
-        !(src0->type == GGML_TYPE_Q8_0 && dst->ne[1] <= 4)) {
+        !(src0->type == GGML_TYPE_Q8_0 && dst->ne[1] <= q8_fuse_max_n)) {
         return false;
     }
 
