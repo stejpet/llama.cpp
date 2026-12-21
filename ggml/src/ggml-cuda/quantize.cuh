@@ -136,3 +136,15 @@ void quantize_scatter_mmq_q8_1_cuda(const void *    x,
                                     int64_t         nrows_dst,
                                     int             n_expert_used,
                                     cudaStream_t    stream);
+
+void quantize_swiglu_mmq_q8_1_cuda(const float *   gate,
+                                   const float *   up,
+                                   const int32_t * ids,
+                                   void *          vy,
+                                   ggml_type       type_src0,
+                                   int64_t         ne00,
+                                   int64_t         s01,
+                                   int64_t         ne0,
+                                   int64_t         ne1,
+                                   cudaStream_t    stream);
+

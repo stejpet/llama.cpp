@@ -93,6 +93,7 @@ static __global__ void mm_ids_helper(
 
     // The blocks after the expert blocks zero the dst rows of the skipped slots (id -1), the tokens are dealt out to them in turn.
     if (int(blockIdx.x) > n_experts) {
+        if (dst == nullptr) { return; }
         const int nblocks = gridDim.x - n_experts - 1;
         for (int it = blockIdx.x - n_experts - 1; it < n_tokens; it += nblocks) {
             for (int iex = 0; iex < n_expert_used; ++iex) {

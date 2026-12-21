@@ -10,3 +10,7 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // fused MUL(x, scale_in) -> ADD(base) -> SIGMOID -> SCALE, dst is the SCALE node
 void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
         const ggml_tensor * base, ggml_tensor * dst);
+// prefill-only fused dsv4_hc_post (nocomb) -> rms_norm -> mul(w_norm), writing both live cur and xn
+bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor * hc_post,
+        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out,
+        ggml_tensor * rms_norm, ggml_tensor * mul_dst);
