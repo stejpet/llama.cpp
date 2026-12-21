@@ -653,7 +653,21 @@ __global__ void k_topk_finalize_bitonic512(
         const float * __restrict__   tau_in,
         float * __restrict__         out_vals,
         int32_t * __restrict__       out_ids,
-        const int                    k) {
+        const int                    k,
+        uint32_t * __restrict__      flag_done = nullptr) {
+    auto signal_done = [&]() {
+#if defined(GGML_USE_HIP)
+        if (flag_done != nullptr) {
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                __threadfence_system();
+                __hip_atomic_fetch_add(flag_done, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+        }
+#else
+        GGML_UNUSED(flag_done);
+#endif
+    };
     __shared__ float   s_v[TOPK_MAX_CANDS];
     __shared__ int32_t s_i[TOPK_MAX_CANDS];
 
@@ -669,6 +683,7 @@ __global__ void k_topk_finalize_bitonic512(
             }
             out_ids[row * k + tid] = tid;
         }
+        signal_done();
         return;
     }
 
@@ -711,6 +726,7 @@ __global__ void k_topk_finalize_bitonic512(
                 out_ids[row * k + tid] = ri;
             }
         }
+        signal_done();
         return;
     }
 
@@ -763,6 +779,7 @@ __global__ void k_topk_finalize_bitonic512(
             }
             out_ids[row * k + tid] = ri;
         }
+        signal_done();
         return;
     }
 
@@ -801,6 +818,7 @@ __global__ void k_topk_finalize_bitonic512(
         }
         out_ids[row * k + tid] = s_i[tid];
     }
+    signal_done();
 }
 
 static bool top_k_fast_small_k_launch(
@@ -883,6 +901,56 @@ bool ggml_cuda_topk_logits_async(
 
     CUDA_CHECK(cudaMemcpyAsync(host_vals, out_vals_d.get(), out_n * sizeof(float),   cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(host_ids,  out_ids_d.get(),  out_n * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    return true;
+}
+
+bool ggml_cuda_topk_logits_in_graph(
+        ggml_backend_cuda_context & ctx,
+        const float *               logits_d,
+        int                         ncols,
+        int                         nrows,
+        int                         k,
+        float *                     coherent_vals,
+        int32_t *                   coherent_ids,
+        uint32_t *                  coherent_flag) {
+    if (!logits_d || !coherent_vals || !coherent_ids || !coherent_flag) {
+        return false;
+    }
+    if (ncols < 8192 || k < 2 || k > TOPK_FAST_MAX_K || nrows < 1 || nrows > 8) {
+        return false;
+    }
+
+    static float * s_scratch[GGML_CUDA_MAX_DEVICES] = {};
+    static size_t  s_scratch_f32[GGML_CUDA_MAX_DEVICES] = {};
+    const int dev = ctx.device;
+    const size_t n_bmax    = (size_t) 8 * TOPK_BM_BLOCKS;
+    const size_t n_row_pad = 64u;
+    const size_t n_cands   = (size_t) 8 * TOPK_MAX_CANDS;
+    const size_t need_f32  = n_bmax + n_row_pad + n_row_pad + n_cands + n_cands;
+    if (s_scratch[dev] == nullptr || s_scratch_f32[dev] < need_f32) {
+        ggml_cuda_set_device(dev);
+        CUDA_CHECK(cudaMalloc(&s_scratch[dev], need_f32 * sizeof(float)));
+        s_scratch_f32[dev] = need_f32;
+    }
+
+    const size_t r_bmax = (size_t) nrows * TOPK_BM_BLOCKS;
+    const size_t r_pad  = ((size_t) nrows + 63u) & ~size_t(63u);
+    const size_t r_cand = (size_t) nrows * TOPK_MAX_CANDS;
+    float *   bmax       = s_scratch[dev];
+    float *   tau        = bmax + r_bmax;
+    int32_t * cand_count = (int32_t *) (tau + r_pad);
+    float *   cand_vals  = (float *)   (cand_count + r_pad);
+    int32_t * cand_ids   = (int32_t *) (cand_vals + r_cand);
+
+    cudaStream_t stream = ctx.stream();
+    k_topk_bm_pass1<<<dim3(TOPK_BM_BLOCKS, nrows), TOPK_BM_THREADS, 0, stream>>>(
+            logits_d, bmax, ncols);
+    k_topk_bm_threshold<<<dim3(1, nrows), TOPK_BM_BLOCKS, 0, stream>>>(
+            bmax, tau, cand_count, k);
+    k_topk_threshold_gather<<<dim3(TOPK_GATHER_BLOCKS, nrows), TOPK_GATHER_THREADS, 0, stream>>>(
+            logits_d, tau, cand_vals, cand_ids, cand_count, ncols);
+    k_topk_finalize_bitonic512<<<dim3(1, nrows), 256, 0, stream>>>(
+            cand_vals, cand_ids, cand_count, tau, coherent_vals, coherent_ids, k, coherent_flag);
     return true;
 }
 

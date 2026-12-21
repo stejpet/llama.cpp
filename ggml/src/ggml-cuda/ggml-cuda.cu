@@ -2873,7 +2873,280 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     return use_cuda_graph;
 }
 
-static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+#ifdef GGML_USE_HIP
+struct ggml_hip_p2p_copy_batch {
+    const void * srcs[4];
+    void       * dsts[4];
+    uint32_t     nbytes[4];
+    uint32_t     stage_off[4];
+    int          n;
+};
+
+struct ggml_hip_p2p_channel {
+    char     * stage_buf  = nullptr; // 256 KiB coherent host-pinned staging buffer
+    uint32_t * flag_ready = nullptr; // coherent host-pinned ready sequence
+    uint32_t * flag_ack   = nullptr; // coherent host-pinned ack sequence
+    uint32_t * seq_send   = nullptr; // device-side send counter on src_dev
+    uint32_t * seq_wait   = nullptr; // device-side wait counter on dst_dev
+    bool       ready      = false;
+};
+
+struct ggml_hip_p2p_arm_state {
+    bool                    in_active  = false;
+    bool                    out_active = false;
+    ggml_hip_p2p_channel *  in_ch      = nullptr;
+    ggml_hip_p2p_channel *  out_ch     = nullptr;
+    ggml_hip_p2p_copy_batch in_batch   = {};
+    ggml_hip_p2p_copy_batch out_batch  = {};
+    uint64_t                sig        = 0;
+};
+
+static std::mutex g_hip_p2p_mutex;
+static ggml_hip_p2p_channel g_hip_p2p_channels[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES];
+static std::unordered_map<ggml_backend_cuda_context *, ggml_hip_p2p_arm_state> g_hip_p2p_arms;
+static std::unordered_map<const void *, uint64_t> g_hip_p2p_graph_sigs;
+
+struct ggml_hip_topk_arm_state {
+    bool          active       = false;
+    bool          fired        = false;
+    const float * logits_d     = nullptr;
+    int           ncols        = 0;
+    int           nrows        = 0;
+    int           k            = 0;
+    uint32_t      expected_seq = 0;
+    uint64_t      sig          = 0;
+    float *       coh_vals     = nullptr;
+    int32_t *     coh_ids      = nullptr;
+    uint32_t *    coh_flag     = nullptr;
+};
+static std::unordered_map<ggml_backend_cuda_context *, ggml_hip_topk_arm_state> g_hip_topk_arms;
+static std::unordered_map<const void *, uint64_t> g_hip_topk_graph_sigs;
+
+static bool ggml_hip_topk_in_graph_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_GPU_TOPK_IN_GRAPH");
+        return !(env != nullptr && atoi(env) == 0);
+    }();
+    return enabled;
+}
+
+static bool ggml_hip_topk_cgraph_produces(const ggml_cgraph * cgraph, const void * logits_d) {
+    for (int i = cgraph->n_nodes - 1; i >= 0; --i) {
+        if (cgraph->nodes[i] && cgraph->nodes[i]->data == logits_d) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static __global__ void ggml_hip_p2p_stage_push_kernel(
+        const ggml_hip_p2p_copy_batch batch,
+        char * __restrict__ stage_sys,
+        uint32_t * __restrict__ seq_send,
+        uint32_t * __restrict__ flag_ready,
+        uint32_t * __restrict__ flag_ack) {
+    __shared__ uint32_t s_next;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        const uint32_t next = *seq_send + 1u;
+        *seq_send = next;
+        if (next > 1u) {
+            while (__hip_atomic_load(flag_ack, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < next - 1u) {
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        s_next = next;
+    }
+    __syncthreads();
+
+    for (int k = 0; k < batch.n; ++k) {
+        const char * s = reinterpret_cast<const char *>(batch.srcs[k]);
+        char       * d = stage_sys + batch.stage_off[k];
+        const uint32_t nb = batch.nbytes[k];
+        if ((((uintptr_t) s | (uintptr_t) d | (uintptr_t) nb) & 15u) == 0u) {
+            const uint4 * s4 = reinterpret_cast<const uint4 *>(s);
+            uint4       * d4 = reinterpret_cast<uint4 *>(d);
+            const uint32_t n4 = nb >> 4;
+            for (uint32_t i = tid; i < n4; i += blockDim.x) {
+                d4[i] = s4[i];
+            }
+        } else {
+            for (uint32_t i = tid; i < nb; i += blockDim.x) {
+                d[i] = s[i];
+            }
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        __hip_atomic_store(flag_ready, s_next, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+static __global__ void ggml_hip_p2p_stage_pull_kernel(
+        const char * __restrict__ stage_sys,
+        const ggml_hip_p2p_copy_batch batch,
+        uint32_t * __restrict__ flag_ready,
+        uint32_t * __restrict__ flag_ack,
+        uint32_t * __restrict__ seq_wait) {
+    __shared__ uint32_t s_target;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        const uint32_t target = *seq_wait + 1u;
+        *seq_wait = target;
+        while (__hip_atomic_load(flag_ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < target) {
+            __builtin_amdgcn_s_sleep(1);
+        }
+        s_target = target;
+    }
+    __syncthreads();
+
+    for (int k = 0; k < batch.n; ++k) {
+        const char * s = stage_sys + batch.stage_off[k];
+        char       * d = reinterpret_cast<char *>(batch.dsts[k]);
+        const uint32_t nb = batch.nbytes[k];
+        if ((((uintptr_t) s | (uintptr_t) d | (uintptr_t) nb) & 15u) == 0u) {
+            const uint4 * s4 = reinterpret_cast<const uint4 *>(s);
+            uint4       * d4 = reinterpret_cast<uint4 *>(d);
+            const uint32_t n4 = nb >> 4;
+            for (uint32_t i = tid; i < n4; i += blockDim.x) {
+                d4[i] = s4[i];
+            }
+        } else {
+            for (uint32_t i = tid; i < nb; i += blockDim.x) {
+                d[i] = s[i];
+            }
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        __hip_atomic_store(flag_ack, s_target, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+static bool ggml_hip_p2p_handoff_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HIP_P2P_GRAPH_HANDOFF");
+        return !(env != nullptr && atoi(env) == 0);
+    }();
+    return enabled;
+}
+
+static ggml_hip_p2p_channel * ggml_hip_p2p_get_channel(int src_dev, int dst_dev) {
+    if (src_dev < 0 || src_dev >= GGML_CUDA_MAX_DEVICES || dst_dev < 0 || dst_dev >= GGML_CUDA_MAX_DEVICES || src_dev == dst_dev) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_hip_p2p_mutex);
+    ggml_hip_p2p_channel & ch = g_hip_p2p_channels[src_dev][dst_dev];
+    if (ch.ready) {
+        return &ch;
+    }
+    int prev_dev = -1;
+    (void) hipGetDevice(&prev_dev);
+
+    void * flags_raw = nullptr;
+    void * stage_raw = nullptr;
+    if (hipHostMalloc(&flags_raw, 256, hipHostMallocCoherent | hipHostMallocMapped) != hipSuccess ||
+            hipHostMalloc(&stage_raw, 262144, hipHostMallocCoherent | hipHostMallocMapped) != hipSuccess) {
+        if (flags_raw) (void) hipHostFree(flags_raw);
+        if (stage_raw) (void) hipHostFree(stage_raw);
+        if (prev_dev >= 0) (void) hipSetDevice(prev_dev);
+        return nullptr;
+    }
+    memset(flags_raw, 0, 256);
+    ch.flag_ready = reinterpret_cast<uint32_t *>(flags_raw);
+    ch.flag_ack   = reinterpret_cast<uint32_t *>(flags_raw) + 16;
+    ch.stage_buf  = reinterpret_cast<char *>(stage_raw);
+
+    ggml_cuda_set_device(src_dev);
+    CUDA_CHECK(hipMalloc(&ch.seq_send, 64));
+    CUDA_CHECK(hipMemset(ch.seq_send, 0, 64));
+
+    ggml_cuda_set_device(dst_dev);
+    CUDA_CHECK(hipMalloc(&ch.seq_wait, 64));
+    CUDA_CHECK(hipMemset(ch.seq_wait, 0, 64));
+
+    if (prev_dev >= 0) {
+        ggml_cuda_set_device(prev_dev);
+    }
+    ch.ready = true;
+    return &ch;
+}
+
+static uint64_t ggml_hip_p2p_compute_sig(const ggml_hip_p2p_arm_state & st) {
+    uint64_t h = 0x123456789abcdef0ULL;
+    if (st.in_active) {
+        h ^= 0x1111ULL ^ ((uintptr_t) st.in_ch * 0x9e3779b97f4a7c15ULL);
+        for (int k = 0; k < st.in_batch.n; ++k) {
+            h ^= ((uintptr_t) st.in_batch.dsts[k] ^ ((uint64_t) st.in_batch.nbytes[k] << 40)) * 0x517cc1b727220a95ULL;
+            h *= 0xbf58476d1ce4e5b9ULL;
+        }
+    }
+    if (st.out_active) {
+        h ^= 0x2222ULL ^ ((uintptr_t) st.out_ch * 0x94d049bb133111ebULL);
+        for (int k = 0; k < st.out_batch.n; ++k) {
+            h ^= ((uintptr_t) st.out_batch.srcs[k] ^ ((uint64_t) st.out_batch.nbytes[k] << 40)) * 0x9e3779b97f4a7c15ULL;
+            h *= 0xbf58476d1ce4e5b9ULL;
+        }
+    }
+    return h;
+}
+
+static bool ggml_hip_p2p_arm_handoff(
+        ggml_backend_t src_backend, ggml_backend_t dst_backend,
+        const ggml_tensor * const * srcs, ggml_tensor * const * dsts, int n_copies) {
+    if (!ggml_hip_p2p_handoff_enabled() || n_copies <= 0 || n_copies > 4) {
+        return false;
+    }
+    if (!ggml_backend_is_cuda(src_backend) || !ggml_backend_is_cuda(dst_backend)) {
+        return false;
+    }
+    ggml_backend_cuda_context * src_ctx = (ggml_backend_cuda_context *) src_backend->context;
+    ggml_backend_cuda_context * dst_ctx = (ggml_backend_cuda_context *) dst_backend->context;
+    if (src_ctx == nullptr || dst_ctx == nullptr || src_ctx->device == dst_ctx->device) {
+        return false;
+    }
+
+    ggml_hip_p2p_channel * ch = ggml_hip_p2p_get_channel(src_ctx->device, dst_ctx->device);
+    if (ch == nullptr) {
+        return false;
+    }
+
+    ggml_hip_p2p_copy_batch batch = {};
+    batch.n = n_copies;
+    uint32_t off = 0;
+    for (int k = 0; k < n_copies; ++k) {
+        const uint32_t nb = (uint32_t) ggml_nbytes(srcs[k]);
+        const uint32_t nb_al = (nb + 15u) & ~15u;
+        if (nb == 0 || off + nb_al > 262144u) {
+            return false;
+        }
+        batch.srcs[k]      = srcs[k]->data;
+        batch.dsts[k]      = dsts[k]->data;
+        batch.nbytes[k]    = nb;
+        batch.stage_off[k] = off;
+        off += nb_al;
+    }
+
+    ggml_hip_p2p_arm_state & src_arm = g_hip_p2p_arms[src_ctx];
+    ggml_hip_p2p_arm_state & dst_arm = g_hip_p2p_arms[dst_ctx];
+    src_arm.out_active = true;
+    src_arm.out_ch     = ch;
+    src_arm.out_batch  = batch;
+    src_arm.sig        = ggml_hip_p2p_compute_sig(src_arm);
+
+    dst_arm.in_active  = true;
+    dst_arm.in_ch      = ch;
+    dst_arm.in_batch   = batch;
+    dst_arm.sig        = ggml_hip_p2p_compute_sig(dst_arm);
+    return true;
+}
+#endif // GGML_USE_HIP
+
+static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph, ggml_backend_cuda_context * cuda_ctx = nullptr) {
     // Include batch/shape signature in the graph cache key so adaptive speculative decoding
     // (e.g. MTP with p_min switching between n=1, 2, 3, 4 tokens) keeps separate captured
     // HIP/CUDA graphs per batch size instead of destroying and re-capturing on every switch.
@@ -2897,6 +3170,18 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
             h ^= h >> 31;
         }
     }
+#ifdef GGML_USE_HIP
+    if (cuda_ctx != nullptr) {
+        auto it = g_hip_p2p_arms.find(cuda_ctx);
+        if (it != g_hip_p2p_arms.end() && (it->second.in_active || it->second.out_active)) {
+            h ^= it->second.sig * 0x9e3779b97f4a7c15ULL;
+        }
+        auto tit = g_hip_topk_arms.find(cuda_ctx);
+        if (tit != g_hip_topk_arms.end() && tit->second.active && ggml_hip_topk_cgraph_produces(cgraph, tit->second.logits_d)) {
+            h ^= tit->second.sig * 0x517cc1b727220a95ULL;
+        }
+    }
+#endif
     if (h == 0) {
         h = 1;
     }
@@ -2906,10 +3191,38 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     bool res = false;
 
-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
+    const void * graph_key = ggml_cuda_graph_get_key(cgraph, cuda_ctx);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
-    if (cgraph->uid != 0 &&
+#ifdef GGML_USE_HIP
+    uint64_t cur_p2p_sig = 0;
+    {
+        auto it = g_hip_p2p_arms.find(cuda_ctx);
+        if (it != g_hip_p2p_arms.end() && (it->second.in_active || it->second.out_active)) {
+            cur_p2p_sig = it->second.sig;
+        }
+    }
+    uint64_t cur_topk_sig = 0;
+    {
+        auto tit = g_hip_topk_arms.find(cuda_ctx);
+        if (tit != g_hip_topk_arms.end() && tit->second.active && ggml_hip_topk_cgraph_produces(cgraph, tit->second.logits_d)) {
+            cur_topk_sig = tit->second.sig;
+        }
+    }
+    auto sig_it = g_hip_p2p_graph_sigs.find(graph_key);
+    auto tsig_it = g_hip_topk_graph_sigs.find(graph_key);
+    const bool p2p_sig_changed = (sig_it == g_hip_p2p_graph_sigs.end() || sig_it->second != cur_p2p_sig) ||
+                                 (tsig_it == g_hip_topk_graph_sigs.end() || tsig_it->second != cur_topk_sig);
+    g_hip_p2p_graph_sigs[graph_key]  = cur_p2p_sig;
+    g_hip_topk_graph_sigs[graph_key] = cur_topk_sig;
+    if (p2p_sig_changed) {
+        res = true;
+    }
+#else
+    const bool p2p_sig_changed = false;
+#endif
+    if (!p2p_sig_changed &&
+        cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
         if (ggml_cuda_graph_debug_enabled()) {
             GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
@@ -3180,6 +3493,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+#ifdef GGML_USE_HIP
+            {
+                auto it = g_hip_p2p_arms.find(cuda_ctx);
+                if (it != g_hip_p2p_arms.end() && it->second.in_active) {
+                    const ggml_hip_p2p_arm_state & arm = it->second;
+                    ggml_hip_p2p_stage_pull_kernel<<<1, 256, 0, cuda_ctx->stream()>>>(
+                        arm.in_ch->stage_buf, arm.in_batch, arm.in_ch->flag_ready, arm.in_ch->flag_ack, arm.in_ch->seq_wait);
+                }
+            }
+#endif
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -3279,6 +3602,25 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+#ifdef GGML_USE_HIP
+            {
+                auto it = g_hip_p2p_arms.find(cuda_ctx);
+                if (it != g_hip_p2p_arms.end() && it->second.out_active) {
+                    const ggml_hip_p2p_arm_state & arm = it->second;
+                    ggml_hip_p2p_stage_push_kernel<<<1, 256, 0, cuda_ctx->stream()>>>(
+                        arm.out_batch, arm.out_ch->stage_buf, arm.out_ch->seq_send, arm.out_ch->flag_ready, arm.out_ch->flag_ack);
+                }
+                auto tit = g_hip_topk_arms.find(cuda_ctx);
+                if (tit != g_hip_topk_arms.end() && tit->second.active && ggml_hip_topk_cgraph_produces(cgraph, tit->second.logits_d)) {
+                    ggml_hip_topk_arm_state & tarm = tit->second;
+                    if (ggml_cuda_topk_logits_in_graph(*cuda_ctx, tarm.logits_d, tarm.ncols, tarm.nrows, tarm.k,
+                                                       tarm.coh_vals, tarm.coh_ids, tarm.coh_flag)) {
+                        tarm.fired = true;
+                        tarm.expected_seq += (uint32_t) tarm.nrows;
+                    }
+                }
+            }
+#endif
         }
 
 #ifdef USE_CUDA_GRAPH
@@ -3306,6 +3648,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
         }
+#ifdef GGML_USE_HIP
+        {
+            auto tit = g_hip_topk_arms.find(cuda_ctx);
+            if (tit != g_hip_topk_arms.end() && tit->second.active && ggml_hip_topk_cgraph_produces(cgraph, tit->second.logits_d)) {
+                tit->second.fired = true;
+                tit->second.expected_seq += (uint32_t) tit->second.nrows;
+            }
+        }
+#endif
 #else
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;
@@ -3344,7 +3695,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     const void * graph_key = nullptr;
 
 #ifdef USE_CUDA_GRAPH
-    graph_key = ggml_cuda_graph_get_key(cgraph);
+    graph_key = ggml_cuda_graph_get_key(cgraph, cuda_ctx);
 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
@@ -3396,6 +3747,20 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
 
+#ifdef GGML_USE_HIP
+    {
+        auto it = g_hip_p2p_arms.find(cuda_ctx);
+        if (it != g_hip_p2p_arms.end()) {
+            it->second.in_active  = false;
+            it->second.out_active = false;
+            it->second.sig        = 0;
+        }
+        auto tit = g_hip_topk_arms.find(cuda_ctx);
+        if (tit != g_hip_topk_arms.end() && tit->second.active && ggml_hip_topk_cgraph_produces(cgraph, tit->second.logits_d)) {
+            tit->second.active = false;
+        }
+    }
+#endif
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
 
@@ -3450,7 +3815,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     }
 
 #ifdef USE_CUDA_GRAPH
-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
+    const void * graph_key = ggml_cuda_graph_get_key(cgraph, cuda_ctx);
     const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 #else
     const bool use_cuda_graph = false;
@@ -4712,6 +5077,83 @@ static bool ggml_backend_cuda_topk_logits_async_proc(
     return ggml_cuda_topk_logits_async(*cuda_ctx, (const float *) t_logits->data, ncols, nrows, k, host_vals, host_ids);
 }
 
+static bool ggml_backend_cuda_topk_logits_arm_proc(
+        ggml_backend_t      backend,
+        const ggml_tensor * t_logits,
+        int                 nrows,
+        int                 k) {
+#ifdef GGML_USE_HIP
+    if (!ggml_hip_topk_in_graph_enabled() || !backend || !t_logits ||
+            t_logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(t_logits)) {
+        return false;
+    }
+    const int ncols = (int) t_logits->ne[0];
+    if (ncols < 8192 || k < 2 || k > 64 || nrows < 1 || nrows > 8) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_hip_topk_arm_state & arm = g_hip_topk_arms[cuda_ctx];
+    if (arm.coh_vals == nullptr) {
+        void * raw = nullptr;
+        const size_t sz = 8 * 64 * (sizeof(float) + sizeof(int32_t)) + 64;
+        if (hipHostMalloc(&raw, sz, hipHostMallocCoherent | hipHostMallocMapped) != hipSuccess) {
+            return false;
+        }
+        memset(raw, 0, sz);
+        arm.coh_vals = reinterpret_cast<float *>(raw);
+        arm.coh_ids  = reinterpret_cast<int32_t *>(arm.coh_vals + 8 * 64);
+        arm.coh_flag = reinterpret_cast<uint32_t *>(arm.coh_ids + 8 * 64);
+        arm.expected_seq = 0;
+    }
+    arm.active   = true;
+    arm.fired    = false;
+    arm.logits_d = (const float *) t_logits->data;
+    arm.ncols    = ncols;
+    arm.nrows    = nrows;
+    arm.k        = k;
+    arm.sig      = ((uintptr_t) arm.logits_d) ^ ((uint64_t) ncols << 32) ^ ((uint64_t) nrows << 16) ^ (uint64_t) k;
+    return true;
+#else
+    GGML_UNUSED(backend); GGML_UNUSED(t_logits); GGML_UNUSED(nrows); GGML_UNUSED(k);
+    return false;
+#endif
+}
+
+static bool ggml_backend_cuda_topk_logits_wait_proc(
+        ggml_backend_t backend,
+        float *        host_vals,
+        int32_t *      host_ids) {
+#ifdef GGML_USE_HIP
+    if (!backend || !host_vals || !host_ids) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    auto it = g_hip_topk_arms.find(cuda_ctx);
+    if (it == g_hip_topk_arms.end() || !it->second.fired) {
+        if (it != g_hip_topk_arms.end()) {
+            it->second.active = false;
+        }
+        return false;
+    }
+    ggml_hip_topk_arm_state & arm = it->second;
+    const uint32_t target = arm.expected_seq;
+    while (__atomic_load_n(arm.coh_flag, __ATOMIC_ACQUIRE) < target) {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#endif
+    }
+    const size_t n_elems = (size_t) arm.nrows * arm.k;
+    memcpy(host_vals, arm.coh_vals, n_elems * sizeof(float));
+    memcpy(host_ids,  arm.coh_ids,  n_elems * sizeof(int32_t));
+    arm.fired  = false;
+    arm.active = false;
+    return true;
+#else
+    GGML_UNUSED(backend); GGML_UNUSED(host_vals); GGML_UNUSED(host_ids);
+    return false;
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -4736,6 +5178,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_topk_logits_async") == 0) {
         return (void *)ggml_backend_cuda_topk_logits_async_proc;
+    }
+    if (strcmp(name, "ggml_backend_cuda_topk_logits_arm") == 0) {
+        return (void *)ggml_backend_cuda_topk_logits_arm_proc;
+    }
+    if (strcmp(name, "ggml_backend_cuda_topk_logits_wait") == 0) {
+        return (void *)ggml_backend_cuda_topk_logits_wait_proc;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
@@ -4812,6 +5260,9 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         return nullptr;
     }
 
+#ifdef GGML_USE_HIP
+    ggml_backend_register_hip_p2p_arm(ggml_hip_p2p_arm_handoff);
+#endif
     ggml_backend_cuda_context * ctx = new ggml_backend_cuda_context(device);
     if (ctx == nullptr) {
         GGML_LOG_ERROR("%s: failed to allocate context\n", __func__);

@@ -2411,11 +2411,19 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+static ggml_hip_p2p_arm_fn g_hip_p2p_arm_fn = NULL;
+
+void ggml_backend_register_hip_p2p_arm(ggml_hip_p2p_arm_fn fn) {
+    g_hip_p2p_arm_fn = fn;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
+    const struct ggml_tensor * p2p_handled[4] = { NULL, NULL, NULL, NULL };
+    int n_p2p_handled = 0;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
@@ -2437,10 +2445,22 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         bool host_read_pending = false;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
+            bool handled_by_p2p = false;
+            for (int ph = 0; ph < n_p2p_handled; ph++) {
+                if (p2p_handled[ph] == input) {
+                    handled_by_p2p = true;
+                    break;
+                }
+            }
+            if (handled_by_p2p) {
+                continue;
+            }
             if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
             }
         }
+        n_p2p_handled = 0;
+
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
             ggml_backend_synchronize(split_backend);
@@ -2452,6 +2472,62 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
                 ggml_backend_sched_copy_input(sched, split, input_id);
+            }
+        }
+
+        // Look ahead to next split: on ROCm/HIP multi-GPU decode, arm in-graph coherent-stage P2P handoff
+        // so split_id pushes its small activation output inside its HIP graph and split_id+1 pulls it
+        // inside its HIP graph without waiting behind ROCm's ~350 us post-HIP-graph teardown barrier.
+        if (!sched->callback_eval && g_hip_p2p_arm_fn != NULL && split_id + 1 < sched->n_splits) {
+            struct ggml_backend_sched_split * next = &splits[split_id + 1];
+            int next_backend_id = next->backend_id;
+            ggml_backend_t next_backend = sched->backends[next_backend_id];
+            if (next_backend_id != split_backend_id &&
+                    split->graph.n_nodes >= 32 && next->graph.n_nodes >= 32 &&
+                    strncmp(ggml_backend_name(split_backend), "ROCm", 4) == 0 &&
+                    strncmp(ggml_backend_name(next_backend), "ROCm", 4) == 0) {
+                const struct ggml_tensor * srcs[4];
+                struct ggml_tensor * dsts[4];
+                int n_p2p = 0;
+                size_t total_bytes = 0;
+                bool ok = true;
+                for (int i = 0; i < next->n_inputs; i++) {
+                    struct ggml_tensor * in = next->inputs[i].tensor;
+                    if (ggml_backend_sched_is_host_weight(in) || !ggml_backend_sched_split_input_requires_copy(sched, &next->inputs[i])) {
+                        continue;
+                    }
+                    int in_bid = tensor_backend_id(in);
+                    if (in_bid != split_backend_id) {
+                        continue;
+                    }
+                    if ((in->flags & GGML_TENSOR_FLAG_INPUT) || n_p2p >= 4) {
+                        ok = false;
+                        break;
+                    }
+                    struct ggml_tensor * in_cpy = ggml_backend_sched_split_input_copy(sched, next, i);
+                    ggml_backend_buffer_t sb = in->view_src ? in->view_src->buffer : in->buffer;
+                    ggml_backend_buffer_t db = in_cpy->view_src ? in_cpy->view_src->buffer : in_cpy->buffer;
+                    const size_t nb = ggml_nbytes(in);
+                    const size_t nb_aligned = (nb + 15u) & ~(size_t)15u;
+                    if (sb == NULL || db == NULL ||
+                            ggml_backend_buffer_is_host(sb) || ggml_backend_buffer_is_host(db) ||
+                            in->type != in_cpy->type ||
+                            !ggml_is_contiguous(in) || !ggml_is_contiguous(in_cpy) ||
+                            nb == 0 || total_bytes + nb_aligned > 262144u) {
+                        ok = false;
+                        break;
+                    }
+                    srcs[n_p2p] = in;
+                    dsts[n_p2p] = in_cpy;
+                    total_bytes += nb_aligned;
+                    n_p2p++;
+                }
+                if (ok && n_p2p > 0 && g_hip_p2p_arm_fn(split_backend, next_backend, srcs, dsts, n_p2p)) {
+                    for (int k = 0; k < n_p2p; k++) {
+                        p2p_handled[k] = srcs[k];
+                    }
+                    n_p2p_handled = n_p2p;
+                }
             }
         }
 

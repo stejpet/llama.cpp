@@ -538,6 +538,11 @@ private:
     ggml_backend_t          logits_lazy_backend   = nullptr;
     const ggml_tensor *     logits_lazy_tensor    = nullptr;
     int64_t                 logits_lazy_n_outputs = 0;
+    bool                    logits_topk_in_graph_armed   = false;
+    bool                    logits_topk_in_graph_pending = false;
+    bool                    decode_pending_host_d2h      = false;
+    bool                    decode_allow_topk_in_graph   = false;
+    ggml_backend_t          logits_topk_in_graph_backend = nullptr;
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;

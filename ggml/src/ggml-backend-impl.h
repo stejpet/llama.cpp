@@ -305,6 +305,13 @@ extern "C" {
 #    define GGML_BACKEND_DL_SCORE_IMPL(score_fn)
 #endif
 
+
+    // Optional ROCm/HIP in-graph coherent-stage P2P handoff hook between consecutive GPU splits
+    typedef bool (*ggml_hip_p2p_arm_fn)(
+            ggml_backend_t src_backend, ggml_backend_t dst_backend,
+            const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, int n_copies);
+    GGML_API void ggml_backend_register_hip_p2p_arm(ggml_hip_p2p_arm_fn fn);
+
 #ifdef  __cplusplus
 }
 #endif

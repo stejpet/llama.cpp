@@ -1218,7 +1218,22 @@ void llama_context::synchronize() {
         return;
     }
 
-    ggml_backend_sched_synchronize(cur_sched());
+    if (logits_topk_in_graph_pending && logits_topk_in_graph_backend && logits_topk_vals && logits_topk_ids) {
+        using topk_wait_fn_t = bool (*)(ggml_backend_t, float *, int32_t *);
+        ggml_backend_dev_t dev = ggml_backend_get_device(logits_topk_in_graph_backend);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto wait_fn = reg ? (topk_wait_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_topk_logits_wait") : nullptr;
+        bool waited = wait_fn && wait_fn(logits_topk_in_graph_backend, logits_topk_vals, logits_topk_ids);
+        logits_topk_in_graph_pending = false;
+        if (!waited || decode_pending_host_d2h) {
+            ggml_backend_sched_synchronize(cur_sched());
+        }
+        decode_pending_host_d2h = false;
+    } else {
+        logits_topk_in_graph_pending = false;
+        decode_pending_host_d2h      = false;
+        ggml_backend_sched_synchronize(cur_sched());
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -2168,6 +2183,8 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers);
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -2322,6 +2339,39 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    logits_topk_in_graph_armed   = false;
+    logits_topk_in_graph_pending = false;
+    logits_topk_in_graph_backend = nullptr;
+    {
+        static const bool gpu_topk_enabled = []() {
+            const char * env = std::getenv("LLAMA_GPU_TOPK_LOGITS");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        auto * t_logits_pre = res->get_logits();
+        const int64_t n_vocab_pre = model.vocab.n_tokens();
+        if (gpu_topk_enabled &&
+            decode_allow_topk_in_graph &&
+            gtype == LLM_GRAPH_TYPE_DECODER &&
+            !cparams.embeddings &&
+            ubatch.n_tokens >= 1 && ubatch.n_tokens <= 4 &&
+            n_outputs >= 1 && n_outputs <= LOGITS_TOPK_MAX_ROWS &&
+            n_vocab_pre >= 8192 && n_vocab_pre <= 262144 &&
+            logits.data != nullptr && t_logits_pre != nullptr &&
+            needs_raw_logits(ubatch, sampling.samplers)) {
+            ggml_backend_t b_res = ggml_backend_sched_get_tensor_backend(use_sched, t_logits_pre);
+            if (b_res) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(b_res);
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                using topk_arm_fn_t = bool (*)(ggml_backend_t, const ggml_tensor *, int, int);
+                auto arm_fn = reg ? (topk_arm_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_topk_logits_arm") : nullptr;
+                if (arm_fn && arm_fn(b_res, t_logits_pre, (int) n_outputs, LOGITS_TOPK_K)) {
+                    logits_topk_in_graph_armed   = true;
+                    logits_topk_in_graph_backend = b_res;
+                }
+            }
+        }
+    }
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
@@ -2451,6 +2501,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     // extract embeddings
     if (embd.data && t_embd_span) {
+            decode_pending_host_d2h = true;
         output_embd_spans(ubatch, t_embd_span);
     } else if (embd.data && t_embd) {
         ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(cur_sched(), t_embd);
@@ -2642,6 +2693,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // TODO: avoid this workaround in the future
     // embedding contexts output every token even when no token is explicitly marked as output
     if (has_samplers) {
+            decode_pending_host_d2h = true;
         std::vector<int32_t> seq_output_count(n_seq_max, 0);
 
         for (const auto & tok : batch_inp.tokens) {
@@ -2825,6 +2877,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    decode_pending_host_d2h = false;
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -2846,7 +2899,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        decode_allow_topk_in_graph = (n_outputs_prev == 0 && n_outputs == n_outputs_all);
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        decode_allow_topk_in_graph = false;
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -2930,7 +2985,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                             logits_topk_ids  = (llama_token *) (base + n_elems * sizeof(float));
                         }
                     }
-                    if (logits_topk_vals && logits_topk_ids &&
+                    if (logits_topk_vals && logits_topk_ids && logits_topk_in_graph_armed && logits_topk_in_graph_backend == backend_res) {
+                        logits_topk_n_rows           = (int32_t) n_outputs;
+                        logits_topk_valid            = true;
+                        logits_raw_valid             = false;
+                        logits_lazy_backend          = backend_res;
+                        logits_lazy_tensor           = t_logits;
+                        logits_lazy_n_outputs        = n_outputs;
+                        logits_topk_in_graph_pending = true;
+                        logits_topk_in_graph_armed   = false;
+                        used_gpu_topk                = true;
+                    } else if (logits_topk_vals && logits_topk_ids &&
                         topk_fn(backend_res, t_logits, (int) n_outputs, LOGITS_TOPK_K, logits_topk_vals, logits_topk_ids)) {
                         logits_topk_n_rows    = (int32_t) n_outputs;
                         logits_topk_valid     = true;
@@ -2944,6 +3009,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
 
             if (!used_gpu_topk) {
+                decode_pending_host_d2h = true;
+                logits_topk_in_graph_armed = false;
                 float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
                 if (n_outputs) {
@@ -2958,8 +3025,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         // extract embeddings
         if (embd.data && t_embd_span) {
+            decode_pending_host_d2h = true;
             output_embd_spans(ubatch, t_embd_span);
         } else if (embd.data && t_embd && n_outputs > 0) {
+            decode_pending_host_d2h = true;
             ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(cur_sched(), t_embd);
             GGML_ASSERT(backend_embd != nullptr);
 
@@ -3037,6 +3106,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+                decode_pending_host_d2h = true;
                 ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
                 extract_all_idxs = extract_all_idxs || !masked;
             }
@@ -3050,6 +3120,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         if (has_samplers) {
+            decode_pending_host_d2h = true;
             const auto stride = n_vocab;
 
             // async copy the sampling data from the backend to the host
