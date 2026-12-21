@@ -736,6 +736,14 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;
     }
+#if defined(GGML_USE_HIP)
+    if (!scale_fold && src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ne11 > MMVQ_MAX_BATCH_SIZE && ne11 <= 16 && ne00 >= 2048 && ne01 <= 4096 &&
+            ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+            ggml_cuda_mul_mat_vec_q8_0_chunked_saddr(ctx, src0, src1, dst)) {
+        return false;
+    }
+#endif
     if (use_mmq_few) {
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;

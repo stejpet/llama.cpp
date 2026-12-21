@@ -1382,10 +1382,13 @@ static __global__ void mul_mat_vec_q6_K_moe_down_fused_k512_n2_dedup_wave64(
     }
 }
 
-// Standalone gfx900 wave64 Q6_K MoE fused down-projection + weighted reduction with expert dedup (K=512, n_tokens=3..4).
-template <int NT, int nwarps_y>
-__launch_bounds__(64 * nwarps_y, 4)
-static __global__ void mul_mat_vec_q6_K_moe_down_fused_k512_n34_dedup_wave64(
+// Standalone gfx900 wave64 Q6_K MoE fused down-projection + weighted reduction for n_tokens=3..4.
+// Launches gdims.y = 2 parallel token-pair slices: blockIdx.y==0 -> tokens (0,1), blockIdx.y==1 -> tokens (2,3) or (2).
+// Gives 2x CU wavefront saturation (512 blocks = 2048 waves vs 256 blocks), 36 VGPR (7 waves/EU), 0 LDS, 0 spills,
+// AND full intra-slot expert deduplication (in -np 2 MTP1, tokens 0&1 belong to slot 0 and tokens 2&3 to slot 1!).
+template <int NT, int nwarps_y, int min_waves_eu>
+__launch_bounds__(64 * nwarps_y, min_waves_eu)
+static __global__ void mul_mat_vec_q6_K_moe_down_fused_k512_n34_pair_dedup_wave64(
         const void * __restrict__ vx,
         const block_q8_1 * __restrict__ vy,
         const int32_t * __restrict__ ids,
@@ -1401,103 +1404,116 @@ static __global__ void mul_mat_vec_q6_K_moe_down_fused_k512_n34_dedup_wave64(
         const uint32_t stride_col_y,
         const uint32_t ids_stride) {
     const int lane     = threadIdx.x;
-    const int sub_id   = lane >> 5;
-    const int sub_lane = lane & 31;
-    const uint32_t row = (blockIdx.x * nwarps_y + threadIdx.y) * 2 + sub_id;
+    const int sub_id   = lane >> 5;       // 0 or 1 -> 2 rows per wave64
+    const int sub_lane = lane & 31;       // 0..31 -> covers both Q6_K blocks (K=512)
+    const uint32_t row = (blockIdx.x * nwarps_y + threadIdx.y) * 2u + (uint32_t) sub_id;
     if (row >= nrows_x) {
         return;
     }
+
+    const uint32_t t_base = blockIdx.y * 2u;
+    const bool has_second = (t_base + 1u) < (uint32_t) NT;
 
     const int kbx = sub_lane >> 4;
     const int kqs = 2 * (sub_lane & 15);
     const int kby = kbx * (QK_K / QK8_1);
 
-    float acc[NT];
-    uint32_t done[NT];
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        acc[t]  = 0.0f;
-        done[t] = 0u;
-    }
+    const int bq8_offset   = 2 * QR6_K * (kqs / (QI6_K / 2)) + (kqs % (QI6_K / 2)) / (QI6_K / 4);
+    const int scale_offset = (QI6_K / 4) * (kqs / (QI6_K / 2)) + (kqs % (QI6_K / 2)) / (QI6_K / 8);
+    const int vh_shift     = 2 * ((kqs % (QI6_K / 2)) / (QI6_K / 4));
+    const int qh_base      = (QI6_K / 4) * (kqs / (QI6_K / 2)) + (kqs % (QI6_K / 4));
+    const int qs_idx       = kqs % QI8_1;
 
-#pragma unroll 1
-    for (int t0 = 0; t0 < NT; ++t0) {
-        const int32_t * ids_t0 = ids + (size_t) t0 * ids_stride;
+    const uint32_t x_blk_off = ((uint32_t) row * stride_row_x + (uint32_t) kbx) * (uint32_t) sizeof(block_q6_K);
+    const uint32_t x_ql_off  = x_blk_off + (uint32_t) (kqs * 4);
+    const uint32_t x_qh_off  = x_blk_off + (uint32_t) (qh_base * 4);
+    const uint32_t x_sc_off  = x_blk_off + (uint32_t) scale_offset;
+    const uint32_t y_ds_off  = (uint32_t) ((kby + bq8_offset) * (int) sizeof(block_q8_1) + (int) offsetof(block_q8_1, ds));
+    const uint32_t y_qs_off  = (uint32_t) ((kby + bq8_offset) * (int) sizeof(block_q8_1) + (int) offsetof(block_q8_1, qs) + qs_idx * 4);
+
+    const int32_t * ids0 = ids + (size_t) t_base * ids_stride;
+    const block_q8_1 * vy0_base = vy + (size_t) t_base * stride_col_y;
+    const size_t w0_base = (size_t) t_base * n_expert_used;
+    const size_t exp_stride_bytes = (size_t) stride_channel_x * sizeof(block_q6_K);
+
+    if (!has_second) {
+        float acc0 = 0.0f;
 #pragma unroll 1
         for (uint32_t e0 = 0; e0 < n_expert_used; ++e0) {
-            if (done[t0] & (1u << e0)) {
-                continue;
-            }
-            const int32_t expert_id = ids_t0[e0];
-            if (expert_id < 0) {
-                continue;
-            }
-            int mt1 = -1, me1 = -1;
-            int mt2 = -1, me2 = -1;
-            for (int t2 = t0 + 1; t2 < NT; ++t2) {
-                const int32_t * ids_t2 = ids + (size_t) t2 * ids_stride;
-                for (uint32_t c = 0; c < n_expert_used; ++c) {
-                    if (!(done[t2] & (1u << c)) && ids_t2[c] == expert_id) {
-                        if (mt1 < 0) {
-                            mt1 = t2; me1 = (int) c;
-                        } else if (mt2 < 0) {
-                            mt2 = t2; me2 = (int) c;
-                        }
-                        break;
-                    }
-                }
-            }
-
-            float w0 = weights[(size_t) t0 * n_expert_used + e0];
-            if (expert_scale != nullptr) {
-                w0 *= expert_scale[(size_t) t0 * n_expert_used + e0];
-            }
+            const int32_t expert_id = __builtin_amdgcn_readfirstlane(ids0[e0]);
+            if (expert_id < 0) continue;
+            float w0 = weights[w0_base + e0];
+            if (expert_scale != nullptr) w0 *= expert_scale[w0_base + e0];
             const uint32_t ey0 = (nchannels_y == 1) ? 0u : e0;
-            const block_q8_1 * ye0 = vy + (size_t) t0 * stride_col_y + (size_t) ey0 * stride_channel_y + kby;
-            const int kbx_idx = (int)((size_t) expert_id * stride_channel_x + (size_t) row * stride_row_x) + kbx;
+            const char * vx_exp = (const char *) vx + (size_t) expert_id * exp_stride_bytes;
+            const char * vy_e0  = (const char *) (vy0_base + (size_t) ey0 * stride_channel_y);
+            acc0 += w0 * q6k_dot_x1_saddr(vx_exp, vy_e0, x_blk_off, x_ql_off, x_qh_off, x_sc_off, y_qs_off, y_ds_off, vh_shift);
+        }
+        acc0 = warp_reduce_sum<32, true>(acc0);
+        if (sub_lane == 0) {
+            dst[(size_t) t_base * nrows_x + row] = acc0;
+        }
+        return;
+    }
 
-            if (mt2 >= 0) {
-                done[mt1] |= (1u << me1);
-                done[mt2] |= (1u << me2);
-                float w1 = weights[(size_t) mt1 * n_expert_used + (uint32_t) me1];
-                float w2 = weights[(size_t) mt2 * n_expert_used + (uint32_t) me2];
-                if (expert_scale != nullptr) {
-                    w1 *= expert_scale[(size_t) mt1 * n_expert_used + (uint32_t) me1];
-                    w2 *= expert_scale[(size_t) mt2 * n_expert_used + (uint32_t) me2];
-                }
-                const uint32_t ey1 = (nchannels_y == 1) ? 0u : (uint32_t) me1;
-                const uint32_t ey2 = (nchannels_y == 1) ? 0u : (uint32_t) me2;
-                const block_q8_1 * ye1 = vy + (size_t) mt1 * stride_col_y + (size_t) ey1 * stride_channel_y + kby;
-                const block_q8_1 * ye2 = vy + (size_t) mt2 * stride_col_y + (size_t) ey2 * stride_channel_y + kby;
-                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
-                q6k_dot_x3(vx, ye0, ye1, ye2, kbx_idx, kqs, d0, d1, d2);
-                acc[t0]  += w0 * d0;
-                acc[mt1] += w1 * d1;
-                acc[mt2] += w2 * d2;
-            } else if (mt1 >= 0) {
-                done[mt1] |= (1u << me1);
-                float w1 = weights[(size_t) mt1 * n_expert_used + (uint32_t) me1];
-                if (expert_scale != nullptr) {
-                    w1 *= expert_scale[(size_t) mt1 * n_expert_used + (uint32_t) me1];
-                }
-                const uint32_t ey1 = (nchannels_y == 1) ? 0u : (uint32_t) me1;
-                const block_q8_1 * ye1 = vy + (size_t) mt1 * stride_col_y + (size_t) ey1 * stride_channel_y + kby;
-                float d0 = 0.0f, d1 = 0.0f;
-                q6k_dot_x2(vx, ye0, ye1, kbx_idx, kqs, d0, d1);
-                acc[t0]  += w0 * d0;
-                acc[mt1] += w1 * d1;
-            } else {
-                acc[t0] += w0 * vec_dot_q6_K_q8_1(vx, ye0, kbx_idx, kqs);
+    const int32_t * ids1 = ids0 + ids_stride;
+    const block_q8_1 * vy1_base = vy0_base + stride_col_y;
+    const size_t w1_base = w0_base + n_expert_used;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    uint32_t matched1 = 0u;
+
+#pragma unroll 1
+    for (uint32_t e0 = 0; e0 < n_expert_used; ++e0) {
+        const int32_t expert_id = __builtin_amdgcn_readfirstlane(ids0[e0]);
+        if (expert_id < 0) continue;
+        int match_e1 = -1;
+        for (uint32_t c = 0; c < n_expert_used; ++c) {
+            if (__builtin_amdgcn_readfirstlane(ids1[c]) == expert_id) {
+                match_e1 = (int) c;
+                break;
             }
+        }
+        float w0 = weights[w0_base + e0];
+        if (expert_scale != nullptr) w0 *= expert_scale[w0_base + e0];
+        const uint32_t ey0 = (nchannels_y == 1) ? 0u : e0;
+        const char * vx_exp = (const char *) vx + (size_t) expert_id * exp_stride_bytes;
+        const char * vy_e0  = (const char *) (vy0_base + (size_t) ey0 * stride_channel_y);
+
+        if (match_e1 >= 0) {
+            matched1 |= (1u << match_e1);
+            float w1 = weights[w1_base + (uint32_t) match_e1];
+            if (expert_scale != nullptr) w1 *= expert_scale[w1_base + (uint32_t) match_e1];
+            const uint32_t ey1 = (nchannels_y == 1) ? 0u : (uint32_t) match_e1;
+            const char * vy_e1 = (const char *) (vy1_base + (size_t) ey1 * stride_channel_y);
+            float d0 = 0.0f, d1 = 0.0f;
+            q6k_dot_x2_saddr(vx_exp, vy_e0, vy_e1, x_blk_off, x_ql_off, x_qh_off, x_sc_off, y_qs_off, y_ds_off, vh_shift, d0, d1);
+            acc0 += w0 * d0;
+            acc1 += w1 * d1;
+        } else {
+            acc0 += w0 * q6k_dot_x1_saddr(vx_exp, vy_e0, x_blk_off, x_ql_off, x_qh_off, x_sc_off, y_qs_off, y_ds_off, vh_shift);
         }
     }
 
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        acc[t] = warp_reduce_sum<32>(acc[t]);
-        if (sub_lane == 0) {
-            dst[(size_t) t * nrows_x + row] = acc[t];
-        }
+#pragma unroll 1
+    for (uint32_t e1 = 0; e1 < n_expert_used; ++e1) {
+        if (matched1 & (1u << e1)) continue;
+        const int32_t expert_id = __builtin_amdgcn_readfirstlane(ids1[e1]);
+        if (expert_id < 0) continue;
+        float w1 = weights[w1_base + e1];
+        if (expert_scale != nullptr) w1 *= expert_scale[w1_base + e1];
+        const uint32_t ey1 = (nchannels_y == 1) ? 0u : e1;
+        const char * vx_exp = (const char *) vx + (size_t) expert_id * exp_stride_bytes;
+        const char * vy_e1  = (const char *) (vy1_base + (size_t) ey1 * stride_channel_y);
+        acc1 += w1 * q6k_dot_x1_saddr(vx_exp, vy_e1, x_blk_off, x_ql_off, x_qh_off, x_sc_off, y_qs_off, y_ds_off, vh_shift);
+    }
+
+    float acc_pair[2] = { acc0, acc1 };
+    warp_reduce_sum_interleaved<32, 2>(acc_pair);
+    if (sub_lane == 0) {
+        dst[(size_t) t_base       * nrows_x + row] = acc_pair[0];
+        dst[(size_t) (t_base + 1) * nrows_x + row] = acc_pair[1];
     }
 }
 
@@ -1536,16 +1552,19 @@ bool ggml_hip_launch_q6_K_moe_down_fused_k512_dedup(
             vx, (const block_q8_1 *) vy, ids, expert_scale, weights, dst,
             nrows_x, n_expert_used, nchannels_y,
             stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, ids_stride);
-    } else if (n_tokens == 3) {
-        mul_mat_vec_q6_K_moe_down_fused_k512_n34_dedup_wave64<3, nwarps_y><<<gdims, bdims, 0, stream>>>(
-            vx, (const block_q8_1 *) vy, ids, expert_scale, weights, dst,
-            nrows_x, n_expert_used, nchannels_y,
-            stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, ids_stride);
     } else {
-        mul_mat_vec_q6_K_moe_down_fused_k512_n34_dedup_wave64<4, nwarps_y><<<gdims, bdims, 0, stream>>>(
-            vx, (const block_q8_1 *) vy, ids, expert_scale, weights, dst,
-            nrows_x, n_expert_used, nchannels_y,
-            stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, ids_stride);
+        const dim3 gdims_p((nrows_x + 2 * nwarps_y - 1) / (2 * nwarps_y), 2, 1);
+        if (n_tokens == 3) {
+            mul_mat_vec_q6_K_moe_down_fused_k512_n34_pair_dedup_wave64<3, nwarps_y, 5><<<gdims_p, bdims, 0, stream>>>(
+                vx, (const block_q8_1 *) vy, ids, expert_scale, weights, dst,
+                nrows_x, n_expert_used, nchannels_y,
+                stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, ids_stride);
+        } else {
+            mul_mat_vec_q6_K_moe_down_fused_k512_n34_pair_dedup_wave64<4, nwarps_y, 5><<<gdims_p, bdims, 0, stream>>>(
+                vx, (const block_q8_1 *) vy, ids, expert_scale, weights, dst,
+                nrows_x, n_expert_used, nchannels_y,
+                stride_row_x, stride_channel_x, stride_channel_y, stride_col_y, ids_stride);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
