@@ -1225,6 +1225,15 @@ void llama_context::synchronize() {
         auto wait_fn = reg ? (topk_wait_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_topk_logits_wait") : nullptr;
         bool waited = wait_fn && wait_fn(logits_topk_in_graph_backend, logits_topk_vals, logits_topk_ids);
         logits_topk_in_graph_pending = false;
+        if (waited && h_nextn_in_graph_dst != nullptr && h_nextn_in_graph_bytes > 0) {
+            using read_aux_fn_t = bool (*)(ggml_backend_t, void *, size_t);
+            auto read_aux_fn = reg ? (read_aux_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_topk_logits_read_aux") : nullptr;
+            if (!read_aux_fn || !read_aux_fn(logits_topk_in_graph_backend, h_nextn_in_graph_dst, h_nextn_in_graph_bytes)) {
+                decode_pending_host_d2h = true;
+            }
+        }
+        h_nextn_in_graph_dst   = nullptr;
+        h_nextn_in_graph_bytes = 0;
         if (!waited || decode_pending_host_d2h) {
             ggml_backend_sched_synchronize(cur_sched());
         }
@@ -1239,6 +1248,8 @@ void llama_context::synchronize() {
     } else {
         logits_topk_in_graph_pending = false;
         decode_pending_host_d2h      = false;
+        h_nextn_in_graph_dst         = nullptr;
+        h_nextn_in_graph_bytes       = 0;
         ggml_backend_sched_synchronize(cur_sched());
     }
 
@@ -2212,7 +2223,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         !moe_cache &&
         sched != nullptr &&
         ubatch.n_tokens >= 1 &&
-        ubatch.n_tokens <= 4;
+        ubatch.n_tokens <= 8;
 
     llm_graph_result * res = nullptr;
     ggml_backend_sched_t use_sched = sched.get();
@@ -2351,6 +2362,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     logits_topk_in_graph_armed   = false;
     logits_topk_in_graph_pending = false;
     logits_topk_in_graph_backend = nullptr;
+    h_nextn_in_graph_armed       = false;
     {
         static const bool gpu_topk_enabled = []() {
             const char * env = std::getenv("LLAMA_GPU_TOPK_LOGITS");
@@ -2362,7 +2374,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             decode_allow_topk_in_graph &&
             (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER || gtype == LLM_GRAPH_TYPE_DECODER_MTP) &&
             !cparams.embeddings &&
-            ubatch.n_tokens >= 1 && ubatch.n_tokens <= 4 &&
+            ubatch.n_tokens >= 1 && ubatch.n_tokens <= 8 &&
             n_outputs >= 1 && n_outputs <= LOGITS_TOPK_MAX_ROWS &&
             n_vocab_pre >= 8192 && n_vocab_pre <= 262144 &&
             logits.data != nullptr && t_logits_pre != nullptr &&
@@ -2376,6 +2388,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 if (arm_fn && arm_fn(b_res, t_logits_pre, (int) n_outputs, LOGITS_TOPK_K)) {
                     logits_topk_in_graph_armed   = true;
                     logits_topk_in_graph_backend = b_res;
+                    static const bool dft_h_in_graph = []() {
+                        const char * e = std::getenv("LLAMA_MTP_DFT_H_IN_GRAPH");
+                        return !(e && e[0] == '0' && e[1] == '\0');
+                    }();
+                    auto * t_h_pre = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
+                    const bool write_h_dev = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
+                    if (dft_h_in_graph && embd_nextn.data && t_h_pre && !write_h_dev &&
+                            cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+                        const int64_t h_rows = cparams.embeddings_nextn_masked ? n_outputs : (int64_t) ubatch.n_tokens;
+                        const size_t  h_bytes = (size_t) h_rows * (size_t) model.hparams.n_embd_nextn() * sizeof(float);
+                        ggml_backend_t b_h = ggml_backend_sched_get_tensor_backend(use_sched, t_h_pre);
+                        using set_aux_fn_t = bool (*)(ggml_backend_t, const ggml_tensor *, size_t);
+                        auto set_aux_fn = (b_h == b_res && reg) ? (set_aux_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_topk_logits_set_aux") : nullptr;
+                        if (set_aux_fn && h_rows > 0 && h_bytes <= 65536 && set_aux_fn(b_res, t_h_pre, h_bytes)) {
+                            h_nextn_in_graph_armed = true;
+                        }
+                    }
                 }
             }
         }
@@ -3118,8 +3147,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                decode_pending_host_d2h = true;
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                const size_t h_copy_bytes = (size_t) n_rows * (size_t) n_embd * sizeof(float);
+                if (h_nextn_in_graph_armed && logits_topk_in_graph_pending && backend_h == logits_topk_in_graph_backend) {
+                    h_nextn_in_graph_dst   = embd_nextn_out;
+                    h_nextn_in_graph_bytes = h_copy_bytes;
+                    h_nextn_in_graph_armed = false;
+                } else {
+                    decode_pending_host_d2h = true;
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, h_copy_bytes);
+                }
                 extract_all_idxs = extract_all_idxs || !masked;
             }
         }

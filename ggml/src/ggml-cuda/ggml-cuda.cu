@@ -2943,6 +2943,24 @@ static ggml_hip_p2p_channel g_hip_p2p_channels[GGML_CUDA_MAX_DEVICES][GGML_CUDA_
 static std::unordered_map<ggml_backend_cuda_context *, ggml_hip_p2p_arm_state> g_hip_p2p_arms;
 static std::unordered_map<const void *, uint64_t> g_hip_p2p_graph_sigs;
 
+static constexpr size_t GGML_HIP_TOPK_AUX_MAX_BYTES = 65536;
+
+static __global__ void ggml_hip_copy_coh_f32_kernel(
+        const float * __restrict__ src,
+        float * __restrict__       dst,
+        const uint32_t             n_floats) {
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t n4  = n_floats >> 2;
+    const uint4 * s4 = reinterpret_cast<const uint4 *>(src);
+    uint4 *       d4 = reinterpret_cast<uint4 *>(dst);
+    for (uint32_t i = tid; i < n4; i += gridDim.x * blockDim.x) {
+        d4[i] = s4[i];
+    }
+    for (uint32_t i = (n4 << 2) + tid; i < n_floats; i += gridDim.x * blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
 struct ggml_hip_topk_arm_state {
     bool          active       = false;
     bool          fired        = false;
@@ -2950,11 +2968,14 @@ struct ggml_hip_topk_arm_state {
     int           ncols        = 0;
     int           nrows        = 0;
     int           k            = 0;
+    const float * aux_d        = nullptr;
+    size_t        aux_bytes    = 0;
     uint32_t      expected_seq = 0;
     uint64_t      sig          = 0;
     float *       coh_vals     = nullptr;
     int32_t *     coh_ids      = nullptr;
     uint32_t *    coh_flag     = nullptr;
+    float *       coh_aux      = nullptr;
 };
 static std::unordered_map<ggml_backend_cuda_context *, ggml_hip_topk_arm_state> g_hip_topk_arms;
 static std::unordered_map<const void *, uint64_t> g_hip_topk_graph_sigs;
@@ -3650,6 +3671,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 auto tit = g_hip_topk_arms.find(cuda_ctx);
                 if (tit != g_hip_topk_arms.end() && tit->second.active && ggml_hip_topk_cgraph_produces(cgraph, tit->second.logits_d)) {
                     ggml_hip_topk_arm_state & tarm = tit->second;
+                    if (tarm.aux_d != nullptr && tarm.aux_bytes > 0 && tarm.coh_aux != nullptr) {
+                        ggml_hip_copy_coh_f32_kernel<<<1, 256, 0, cuda_ctx->stream()>>>(
+                            tarm.aux_d, tarm.coh_aux, (uint32_t) (tarm.aux_bytes / sizeof(float)));
+                    }
                     if (ggml_cuda_topk_logits_in_graph(*cuda_ctx, tarm.logits_d, tarm.ncols, tarm.nrows, tarm.k,
                                                        tarm.coh_vals, tarm.coh_ids, tarm.coh_flag)) {
                         tarm.fired  = true;
@@ -5134,7 +5159,8 @@ static bool ggml_backend_cuda_topk_logits_arm_proc(
     ggml_hip_topk_arm_state & arm = g_hip_topk_arms[cuda_ctx];
     if (arm.coh_vals == nullptr) {
         void * raw = nullptr;
-        const size_t sz = 8 * 64 * (sizeof(float) + sizeof(int32_t)) + 64;
+        const size_t base_sz = 8 * 64 * (sizeof(float) + sizeof(int32_t)) + 64;
+        const size_t sz = base_sz + GGML_HIP_TOPK_AUX_MAX_BYTES;
         if (hipHostMalloc(&raw, sz, hipHostMallocCoherent | hipHostMallocMapped) != hipSuccess) {
             return false;
         }
@@ -5142,18 +5168,66 @@ static bool ggml_backend_cuda_topk_logits_arm_proc(
         arm.coh_vals = reinterpret_cast<float *>(raw);
         arm.coh_ids  = reinterpret_cast<int32_t *>(arm.coh_vals + 8 * 64);
         arm.coh_flag = reinterpret_cast<uint32_t *>(arm.coh_ids + 8 * 64);
+        arm.coh_aux  = reinterpret_cast<float *>(reinterpret_cast<char *>(raw) + base_sz);
         arm.expected_seq = 0;
     }
-    arm.active   = true;
-    arm.fired    = false;
-    arm.logits_d = (const float *) t_logits->data;
-    arm.ncols    = ncols;
-    arm.nrows    = nrows;
-    arm.k        = k;
-    arm.sig      = ((uintptr_t) arm.logits_d) ^ ((uint64_t) ncols << 32) ^ ((uint64_t) nrows << 16) ^ (uint64_t) k;
+    arm.active    = true;
+    arm.fired     = false;
+    arm.logits_d  = (const float *) t_logits->data;
+    arm.ncols     = ncols;
+    arm.nrows     = nrows;
+    arm.k         = k;
+    arm.aux_d     = nullptr;
+    arm.aux_bytes = 0;
+    arm.sig       = ((uintptr_t) arm.logits_d) ^ ((uint64_t) ncols << 32) ^ ((uint64_t) nrows << 16) ^ (uint64_t) k;
     return true;
 #else
     GGML_UNUSED(backend); GGML_UNUSED(t_logits); GGML_UNUSED(nrows); GGML_UNUSED(k);
+    return false;
+#endif
+}
+
+static bool ggml_backend_cuda_topk_logits_set_aux_proc(
+        ggml_backend_t      backend,
+        const ggml_tensor * t_aux,
+        size_t              aux_bytes) {
+#ifdef GGML_USE_HIP
+    if (!backend || !t_aux || !t_aux->data || aux_bytes == 0 || aux_bytes > GGML_HIP_TOPK_AUX_MAX_BYTES || (aux_bytes % sizeof(float)) != 0) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    auto it = g_hip_topk_arms.find(cuda_ctx);
+    if (it == g_hip_topk_arms.end() || !it->second.active || !it->second.coh_aux) {
+        return false;
+    }
+    ggml_hip_topk_arm_state & arm = it->second;
+    arm.aux_d     = (const float *) t_aux->data;
+    arm.aux_bytes = aux_bytes;
+    arm.sig      ^= (((uintptr_t) arm.aux_d) * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t) aux_bytes << 7);
+    return true;
+#else
+    GGML_UNUSED(backend); GGML_UNUSED(t_aux); GGML_UNUSED(aux_bytes);
+    return false;
+#endif
+}
+
+static bool ggml_backend_cuda_topk_logits_read_aux_proc(
+        ggml_backend_t backend,
+        void *         host_dst,
+        size_t         aux_bytes) {
+#ifdef GGML_USE_HIP
+    if (!backend || !host_dst || aux_bytes == 0) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    auto it = g_hip_topk_arms.find(cuda_ctx);
+    if (it == g_hip_topk_arms.end() || !it->second.coh_aux || it->second.aux_bytes < aux_bytes) {
+        return false;
+    }
+    memcpy(host_dst, it->second.coh_aux, aux_bytes);
+    return true;
+#else
+    GGML_UNUSED(backend); GGML_UNUSED(host_dst); GGML_UNUSED(aux_bytes);
     return false;
 #endif
 }
@@ -5223,6 +5297,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_topk_logits_wait") == 0) {
         return (void *)ggml_backend_cuda_topk_logits_wait_proc;
+    }
+    if (strcmp(name, "ggml_backend_cuda_topk_logits_set_aux") == 0) {
+        return (void *)ggml_backend_cuda_topk_logits_set_aux_proc;
+    }
+    if (strcmp(name, "ggml_backend_cuda_topk_logits_read_aux") == 0) {
+        return (void *)ggml_backend_cuda_topk_logits_read_aux_proc;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;

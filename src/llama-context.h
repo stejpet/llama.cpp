@@ -543,6 +543,9 @@ private:
     bool                    decode_pending_host_d2h      = false;
     bool                    decode_allow_topk_in_graph   = false;
     ggml_backend_t          logits_topk_in_graph_backend = nullptr;
+    bool                    h_nextn_in_graph_armed       = false;
+    float *                 h_nextn_in_graph_dst         = nullptr;
+    size_t                  h_nextn_in_graph_bytes       = 0;
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;
