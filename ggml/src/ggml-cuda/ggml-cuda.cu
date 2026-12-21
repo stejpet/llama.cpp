@@ -30,6 +30,7 @@
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fusion.cuh"
+#include "ggml-cuda/q6k-soa-hip.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
@@ -1144,6 +1145,11 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+#ifdef GGML_USE_HIP
+    if (ctx != nullptr && ctx->dev_ptr != nullptr && buffer->size > 0) {
+        ggml_hip_q6k_soa_unregister_range(ctx->dev_ptr, buffer->size);
+    }
+#endif
     delete ctx;
 }
 
@@ -1263,7 +1269,12 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 
     ggml_cuda_set_device(ctx->device);
 #ifdef GGML_USE_HIP
+    const bool is_weight_buf = (ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE);
     if (ggml_hip_dev_h2d_stage_copy(ctx->device, (char *) tensor->data + offset, data, size)) {
+        if (is_weight_buf && tensor->type == GGML_TYPE_Q6_K && offset + size == ggml_nbytes(tensor)) {
+            ggml_hip_dev_h2d_flush(ctx->device);
+            ggml_hip_maybe_repack_q6k_soa(ctx->device, tensor, offset, size, cudaStreamPerThread);
+        }
         return;
     }
     ggml_hip_dev_h2d_flush(ctx->device);
@@ -1271,11 +1282,19 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             ctx->memcpy_host_to_device_staged(
                 (char *) tensor->data + offset, size,
                 (const char *) data, size, size, 1, cudaStreamPerThread)) {
+        if (is_weight_buf) {
+            ggml_hip_maybe_repack_q6k_soa(ctx->device, tensor, offset, size, cudaStreamPerThread);
+        }
         return;
     }
 #endif // GGML_USE_HIP
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+#ifdef GGML_USE_HIP
+    if (is_weight_buf) {
+        ggml_hip_maybe_repack_q6k_soa(ctx->device, tensor, offset, size, cudaStreamPerThread);
+    }
+#endif
 }
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -1284,6 +1303,9 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     ggml_cuda_set_device(ctx->device);
 #ifdef GGML_USE_HIP
     ggml_hip_dev_h2d_flush(ctx->device);
+    if (ggml_hip_q6k_soa_unpack_to_host(ctx->device, tensor, data, offset, size, cudaStreamPerThread, /*sync=*/true)) {
+        return;
+    }
 #endif
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -2691,14 +2713,24 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
 #ifdef GGML_USE_HIP
+    const bool is_weight_buf = (ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_COMPUTE);
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_hip_dev_h2d_flush(cuda_ctx->device);
     if (ggml_hip_ctx_h2d_stage_copy(cuda_ctx, (char *) tensor->data + offset, data, size)) {
+        if (is_weight_buf && tensor->type == GGML_TYPE_Q6_K && offset + size == ggml_nbytes(tensor)) {
+            ggml_hip_ctx_h2d_flush(cuda_ctx);
+            ggml_hip_maybe_repack_q6k_soa(cuda_ctx->device, tensor, offset, size, cuda_ctx->stream());
+        }
         return;
     }
     ggml_hip_ctx_h2d_flush(cuda_ctx);
 #endif
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+#ifdef GGML_USE_HIP
+    if (is_weight_buf) {
+        ggml_hip_maybe_repack_q6k_soa(cuda_ctx->device, tensor, offset, size, cuda_ctx->stream());
+    }
+#endif
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -2711,6 +2743,11 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+#ifdef GGML_USE_HIP
+    if (ggml_hip_q6k_soa_unpack_to_host(cuda_ctx->device, tensor, data, offset, size, cuda_ctx->stream(), /*sync=*/false)) {
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
 

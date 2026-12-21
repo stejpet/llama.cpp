@@ -97,13 +97,16 @@ static void launch_moe_weighted_reduction(const T *     experts,
     if constexpr (std::is_same<T, float>::value) {
         if ((n_embd & 3) == 0 && ((uintptr_t) experts & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
             const int64_t n_embd4 = n_embd >> 2;
-            const int64_t by = (n_embd4 + threads - 1) / threads;
+            // On Vega 10, 512 tokens x 2 y-blocks = 1,024 blocks hits the 1,024-block HW dispatch cliff (2x slowdown).
+            // Use 512 threads when n_embd4 >= 512 so by=1 (512 blocks total for ub=512).
+            const int vec4_threads = (n_embd4 >= 512) ? 512 : threads;
+            const int64_t by = (n_embd4 + vec4_threads - 1) / vec4_threads;
             const dim3 blocks(n_tokens, by, 1);
             if (n_expert_used == 8) {
-                moe_weighted_reduction_f32_vec4<8><<<blocks, threads, 0, stream>>>(
+                moe_weighted_reduction_f32_vec4<8><<<blocks, vec4_threads, 0, stream>>>(
                     (const float4 *) experts, expert_scale, weights, (float4 *) dst, n_embd4, n_tokens, 8);
             } else {
-                moe_weighted_reduction_f32_vec4<0><<<blocks, threads, 0, stream>>>(
+                moe_weighted_reduction_f32_vec4<0><<<blocks, vec4_threads, 0, stream>>>(
                     (const float4 *) experts, expert_scale, weights, (float4 *) dst, n_embd4, n_tokens, n_expert_used);
             }
             return;

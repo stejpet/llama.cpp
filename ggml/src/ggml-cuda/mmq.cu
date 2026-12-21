@@ -3,6 +3,7 @@
 #include "mmq-config.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "q6k-soa-hip.cuh"
 
 #include <climits>
 #include <cstdint>
@@ -398,13 +399,17 @@ void ggml_cuda_mul_mat_q(
     const int64_t s13 = ne12*s12;
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
+    bool x_is_soa = false;
+#if defined(GGML_USE_HIP)
+    x_is_soa = (src0->type == GGML_TYPE_Q6_K) && ggml_hip_is_q6k_soa(src0->data);
+#endif
     const mmq_args args = {
         src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d, dst->type,
         src1_scale.ptr,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        ntj, J_best, fusion_device};
+        ntj, J_best, fusion_device, x_is_soa};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }

@@ -22,12 +22,12 @@ static __device__ __forceinline__ uint32_t mmq_half2_to_u32(const half2 h) {
     return v.u32;
 }
 
-template <int J, bool fallback>
+template <int J, bool fallback, bool is_soa = false>
 static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
         int * __restrict__ data_mul_mat_q, float * __restrict__ sum,
         const int stride_row_x, const int ncols_y, const int tile_x_i_max,
-        const int kb0_start, const int kb0_stop) {
+        const int kb0_start, const int kb0_stop, const int soa_n_blks_exp = 0) {
     constexpr int nwarps = 4;
     constexpr int ncols_per_warp = J / nwarps;
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int); // 36 ints
@@ -51,23 +51,35 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
     const half2 bias_q6 = __float2half2_rn(-1056.0f);
     const half2 bias_q8 = __float2half2_rn(-1152.0f);
 
-    // Vega 10 SADDR addressing: uniform 64-bit SGPR base + single (size_t) u32 VGPR offset + const imm13.
-    // Triggers global_load_* v, v_off32, s[base] offset:imm13 + global_load_short_d16_hi with 0 spills!
-    const uint32_t row_stride_bytes = (uint32_t) __builtin_amdgcn_readfirstlane(stride_row_x) * (uint32_t) sizeof(block_q6_K);
+    // Vega 10 SADDR addressing: compile-time AoS vs 4-plane SoA -> 0 extra VGPRs, 0 spills!
+    const uint32_t stride_row_x_u = (uint32_t) __builtin_amdgcn_readfirstlane(stride_row_x);
+    const uint32_t row_stride_bytes = stride_row_x_u * (uint32_t) sizeof(block_q6_K);
     const int offset_x_u  = __builtin_amdgcn_readfirstlane(offset_x);
     const int kb0_start_u = __builtin_amdgcn_readfirstlane(kb0_start);
     const int kb0_stop_u  = __builtin_amdgcn_readfirstlane(kb0_stop);
     const int ncols_y_u   = __builtin_amdgcn_readfirstlane(ncols_y);
     const int tile_imax_u = __builtin_amdgcn_readfirstlane(tile_x_i_max);
+    const uint32_t soa_u  = (uint32_t) __builtin_amdgcn_readfirstlane(soa_n_blks_exp);
 
     for (int kb0 = kb0_start_u; kb0 < kb0_stop_u; ++kb0) {
-        const char * x_kb0 = x + (size_t) (offset_x_u + kb0) * sizeof(block_q6_K);
+        const uint32_t blk0 = (uint32_t) (offset_x_u + kb0);
+        const char * x_kb0  = is_soa ? x : (x + (size_t) blk0 * sizeof(block_q6_K));
 
         // Load 4 FP16 block scales with SADDR + __halves2half2 -> global_load_ushort + global_load_short_d16_hi!
         __half d_h[4];
 #pragma unroll
         for (int iter = 0; iter < 4; ++iter) {
-            if constexpr (!fallback) {
+            if constexpr (is_soa) {
+                if constexpr (!fallback) {
+                    const char * xb = x + (size_t) (soa_u * 208u + ((blk0 + (uint32_t) (iter * 16) * stride_row_x_u) << 1));
+                    const uint32_t ro = ((uint32_t) row0 * stride_row_x_u) << 1;
+                    d_h[iter] = *reinterpret_cast<const __half *>(xb + (size_t) ro);
+                } else {
+                    const char * xb = x + (size_t) (soa_u * 208u + (blk0 << 1));
+                    const uint32_t ro = ((uint32_t) min(iter * 16 + row0, tile_imax_u) * stride_row_x_u) << 1;
+                    d_h[iter] = *reinterpret_cast<const __half *>(xb + (size_t) ro);
+                }
+            } else if constexpr (!fallback) {
                 const char * xb = x_kb0 + (size_t) ((uint32_t) (iter * 16) * row_stride_bytes);
                 const uint32_t ro = (uint32_t) row0 * row_stride_bytes;
                 d_h[iter] = *reinterpret_cast<const __half *>(xb + (size_t) ro + offsetof(block_q6_K, d));
@@ -89,7 +101,22 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
             const char * x_qh_h = x_kb0 + (size_t) (h * 32);
 #pragma unroll
             for (int iter = 0; iter < 4; ++iter) {
-                if constexpr (!fallback) {
+                if constexpr (is_soa) {
+                    if constexpr (!fallback) {
+                        const uint32_t b_it = blk0 + (uint32_t) (iter * 16) * stride_row_x_u;
+                        const uint32_t rb = (uint32_t) row0 * stride_row_x_u;
+                        const char * b_ql = x + (size_t) ((b_it << 7) + (uint32_t) (h * 64));
+                        const char * b_qh = x + (size_t) ((soa_u << 7) + (b_it << 6) + (uint32_t) (h * 32));
+                        ql_arr[iter] = *reinterpret_cast<const int *>(b_ql + (size_t) ((rb << 7) + (uint32_t) (t * 4)));
+                        qh_arr[iter] = *reinterpret_cast<const int *>(b_qh + (size_t) ((rb << 6) + (uint32_t) ((t & 7) * 4)));
+                    } else {
+                        const uint32_t rb = (uint32_t) min(iter * 16 + row0, tile_imax_u) * stride_row_x_u;
+                        const char * b_ql = x + (size_t) ((blk0 << 7) + (uint32_t) (h * 64));
+                        const char * b_qh = x + (size_t) ((soa_u << 7) + (blk0 << 6) + (uint32_t) (h * 32));
+                        ql_arr[iter] = *reinterpret_cast<const int *>(b_ql + (size_t) ((rb << 7) + (uint32_t) (t * 4)));
+                        qh_arr[iter] = *reinterpret_cast<const int *>(b_qh + (size_t) ((rb << 6) + (uint32_t) ((t & 7) * 4)));
+                    }
+                } else if constexpr (!fallback) {
                     const size_t it_off = (size_t) ((uint32_t) (iter * 16) * row_stride_bytes);
                     const uint32_t ro = (uint32_t) row0 * row_stride_bytes;
                     ql_arr[iter] = *reinterpret_cast<const int *>((x_ql_h + it_off) + (size_t) (uint32_t) (ro + (uint32_t) (t * 4)));
@@ -117,7 +144,18 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
                 const char * x_sc_hs = x_kb0 + (size_t) (h * 8 + sub * 4);
 #pragma unroll
                 for (int iter = 0; iter < 4; ++iter) {
-                    if constexpr (!fallback) {
+                    if constexpr (is_soa) {
+                        if constexpr (!fallback) {
+                            const uint32_t b_it = blk0 + (uint32_t) (iter * 16) * stride_row_x_u;
+                            const char * b_sc = x + (size_t) (soa_u * 192u + (b_it << 4) + (uint32_t) (h * 8 + sub * 4));
+                            const uint32_t ro = (((uint32_t) row0 * stride_row_x_u) << 4) + (uint32_t) (t >> 2);
+                            sc_raw[iter] = *reinterpret_cast<const int8_t *>(b_sc + (size_t) ro);
+                        } else {
+                            const char * b_sc = x + (size_t) (soa_u * 192u + (blk0 << 4) + (uint32_t) (h * 8 + sub * 4));
+                            const uint32_t ro = (((uint32_t) min(iter * 16 + row0, tile_imax_u) * stride_row_x_u) << 4) + (uint32_t) (t >> 2);
+                            sc_raw[iter] = *reinterpret_cast<const int8_t *>(b_sc + (size_t) ro);
+                        }
+                    } else if constexpr (!fallback) {
                         const size_t it_off = (size_t) ((uint32_t) (iter * 16) * row_stride_bytes);
                         const uint32_t ro = (uint32_t) row0 * row_stride_bytes;
                         sc_raw[iter] = *reinterpret_cast<const int8_t *>((x_sc_hs + it_off) + (size_t) (uint32_t) (ro + (uint32_t) (t >> 2)) + offsetof(block_q6_K, scales));

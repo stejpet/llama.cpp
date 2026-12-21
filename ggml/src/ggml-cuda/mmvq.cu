@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "mmvq.cuh"
+#include "q6k-soa-hip.cuh"
 
 #if defined(GGML_USE_HIP)
 extern bool ggml_hip_launch_q6_K_moe_gate_up_dedup(
@@ -18,6 +19,11 @@ extern bool ggml_hip_launch_q6_K_moe_down_fused_k512_dedup(
         uint32_t nrows_x, uint32_t n_expert_used, uint32_t n_tokens, uint32_t nchannels_y,
         uint32_t stride_row_x, uint32_t stride_channel_x, uint32_t stride_channel_y,
         uint32_t stride_col_y, uint32_t ids_stride, cudaStream_t stream);
+extern bool ggml_hip_launch_q6_K_moe_unfused_soa(
+        const void * vx, const void * vy, const int32_t * ids, float * dst,
+        uint32_t ncols_x, uint32_t nrows_x, uint3 nchannels_y, uint32_t nchannels_dst, uint32_t ncols_dst,
+        uint32_t stride_row_x, uint32_t stride_channel_x, uint32_t stride_channel_y, uint32_t stride_col_y,
+        uint32_t stride_channel_dst, uint32_t stride_col_dst, uint32_t ids_stride, cudaStream_t stream);
 #endif
 #include "convert.cuh"
 #include "quantize.cuh"
@@ -2070,7 +2076,7 @@ static bool try_launch_q8_0_gcn_saddr_wave64(
         const int nsamples_x, const int nsamples_dst,
         const int cc, const int warp_size, cudaStream_t stream) {
     if (!GGML_CUDA_CC_IS_GCN(cc) || warp_size != 64 || type_dst != GGML_TYPE_F32 ||
-            ncols_dst < 1 || ncols_dst > 16 || (ncols_x % QK8_0) != 0 ||
+            ncols_dst < 1 || ncols_dst > 4 || (ncols_x % QK8_0) != 0 ||
             nchannels_x != 1 || nchannels_y != 1 || nchannels_dst != 1 ||
             nsamples_x != 1 || nsamples_dst != 1) {
         return false;
@@ -2091,22 +2097,7 @@ static bool try_launch_q8_0_gcn_saddr_wave64(
         const char * env = getenv("GGML_HIP_Q8_VPK");
         return !(env != nullptr && env[0] == '0');
     }();
-    static const bool enable_chunked = []() {
-        const char * env = getenv("GGML_HIP_Q8_CHUNKED");
-        return !(env != nullptr && env[0] == '0');
-    }();
-    if (ncols_dst > 4) {
-        if (enable_chunked && !has_gate_swiglu && ncols_x >= 2048 && nrows_x <= 4096) {
-            const dim3 gdims_c((uint32_t) nrows_x, (uint32_t) ((ncols_dst + 3) / 4), 1);
-            const dim3 bdims_c(64, 2, 1);
-            mul_mat_vec_q8_0_gcn_vpk_i4_chunk4_wave64<1><<<gdims_c, bdims_c, 0, stream>>>(
-                vx, (const block_q8_1 *) vy, (float *) dst,
-                ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst);
-            CUDA_CHECK(cudaGetLastError());
-            return true;
-        }
-        return false;
-    }
+
     if (enable_vpk && !has_gate_swiglu && ncols_dst >= 3 && ncols_dst <= 4 && ncols_x >= 2048 && nrows_x >= 2048) {
         uint32_t nblks_v = (uint32_t) (((uint32_t) nrows_x + 1u) / 2u);
         if (nblks_v >= 1009u && nblks_v <= 1024u) {
@@ -2868,12 +2859,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
             CUDA_CHECK(cudaGetLastError());
             return;
         }
-        if (has_ids && ncols_dst >= 2 && ncols_dst <= 4 && nsamples_dst == 1 && warp_size == 64 && type_dst == GGML_TYPE_F32 &&
-                fusion.gate != nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
-                fusion.shared_up == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr &&
-                fusion.glu_op == GGML_GLU_OP_SWIGLU) {
-            if (ggml_hip_launch_q6_K_moe_gate_up_dedup(
-                    vx, fusion.gate, vy, ids, (float *) dst,
+        if (has_ids && nsamples_dst == 1 && warp_size == 64 && type_dst == GGML_TYPE_F32 &&
+                fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.x_scale == nullptr &&
+                ggml_hip_is_q6k_soa(vx)) {
+            if (ggml_hip_launch_q6_K_moe_unfused_soa(
+                    vx, vy, ids, (float *) dst,
                     ncols_x, nrows_x, nchannels_y_fd, nchannels_dst, ncols_dst,
                     stride_row_x, stride_channel_x, stride_channel_y, stride_col_y,
                     stride_channel_dst, stride_col_dst, ids_stride, stream)) {
@@ -3968,7 +3958,7 @@ void ggml_cuda_mul_mat_vec_q_moe_down_fused(
 
 #if defined(GGML_USE_HIP)
     if (src0->type == GGML_TYPE_Q6_K && ncols_x == 512 && warp_size == 64) {
-        if (n_tokens >= 2 && n_tokens <= 4 &&
+        if (((n_tokens >= 2 && n_tokens <= 4) || (n_tokens == 1 && ggml_hip_is_q6k_soa(src0->data))) &&
                 ggml_hip_launch_q6_K_moe_down_fused_k512_dedup(
                     src0->data, src1_q8_1_d, ids_d, escale_d, weights_d, dst_d,
                     nrows_x, n_expert_used, n_tokens, nchannels_y,

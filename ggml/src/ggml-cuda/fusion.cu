@@ -13,6 +13,7 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
+#include "q6k-soa-hip.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
@@ -2267,6 +2268,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (node->op == GGML_OP_MUL_MAT_ID && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
             (node->src[0]->type == GGML_TYPE_Q6_K || node->src[0]->type == GGML_TYPE_Q8_0) &&
             node->type == GGML_TYPE_F32 && node->ne[3] == 1 && node->ne[2] >= 1 && node->ne[2] <= MMVQ_MAX_BATCH_SIZE &&
+#if defined(GGML_USE_HIP)
+            (node->src[0]->type != GGML_TYPE_Q6_K || node->ne[2] <= 4 || !ggml_hip_is_q6k_soa(node->src[0]->data)) &&
+#endif
             node->src[2] != nullptr && node->src[2]->type == GGML_TYPE_I32 &&
             (node->src[1]->type == GGML_TYPE_F32 || node->src[1]->type == GGML_TYPE_BF16)) {
         ggml_cuda_moe_weighted_reduction_match match;
