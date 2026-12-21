@@ -1669,6 +1669,198 @@ static __global__ void mul_mat_vec_q8_0_gcn_saddr_wave64(
     }
 }
 
+
+// VOP3P Rapid Packed Math int16 (v_pk_mul_lo_u16 + v_pk_mad_i16) + int4 (16B/load) Q8_0 MMVQ for Vega 10 (gfx900)
+// Amortizes i8->i16x2 unpack across rpb x ncols_dst outer product on N=2..4 (K>=2048, M>=2048).
+// Overflow-proof: quantize_q8_1 outputs y in [-127, +127], so |x0*y0 + x1*y1| <= 128*127*2 = 32512 <= 32767.
+static __device__ __forceinline__ void q8_unpack_i8x4_to_i16x2(const uint32_t w, uint32_t & ev, uint32_t & od) {
+#if defined(__gfx900__)
+    asm("v_pk_ashrrev_i16 %0, 8, %1 op_sel_hi:[0,1]" : "=v"(od) : "v"(w));
+    uint32_t tmp;
+    asm("v_pk_lshlrev_b16 %0, 8, %1 op_sel_hi:[0,1]" : "=v"(tmp) : "v"(w));
+    asm("v_pk_ashrrev_i16 %0, 8, %1 op_sel_hi:[0,1]" : "=v"(ev) : "v"(tmp));
+#else
+    const int8_t b0 = (int8_t) (w & 0xffu);
+    const int8_t b1 = (int8_t) ((w >> 8) & 0xffu);
+    const int8_t b2 = (int8_t) ((w >> 16) & 0xffu);
+    const int8_t b3 = (int8_t) ((w >> 24) & 0xffu);
+    ev = ((uint32_t) (uint16_t) (int16_t) b0) | (((uint32_t) (uint16_t) (int16_t) b2) << 16);
+    od = ((uint32_t) (uint16_t) (int16_t) b1) | (((uint32_t) (uint16_t) (int16_t) b3) << 16);
+#endif
+}
+
+static __device__ __forceinline__ int q8_dot_vpk_acc(
+        const uint32_t ae, const uint32_t ao, const uint32_t be, const uint32_t bo, const int acc) {
+#if defined(__gfx900__)
+    uint32_t prod;
+    asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(prod) : "v"(ae), "v"(be));
+    asm("v_pk_mad_i16 %0, %1, %2, %3" : "=v"(prod) : "v"(ao), "v"(bo), "v"(prod));
+    int sum;
+    asm("v_add_u32_sdwa %0, sext(%1), sext(%1) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_0 src1_sel:WORD_1"
+        : "=v"(sum) : "v"(prod));
+    return acc + sum;
+#else
+    const int16_t ae0 = (int16_t) (ae & 0xffffu), ae1 = (int16_t) (ae >> 16);
+    const int16_t ao0 = (int16_t) (ao & 0xffffu), ao1 = (int16_t) (ao >> 16);
+    const int16_t be0 = (int16_t) (be & 0xffffu), be1 = (int16_t) (be >> 16);
+    const int16_t bo0 = (int16_t) (bo & 0xffffu), bo1 = (int16_t) (bo >> 16);
+    return acc + (int) ae0 * (int) be0 + (int) ao0 * (int) bo0 + (int) ae1 * (int) be1 + (int) ao1 * (int) bo1;
+#endif
+}
+
+template <int ncols_dst, int rpb>
+__launch_bounds__(128, 2)
+static __global__ void mul_mat_vec_q8_0_gcn_vpk_i4_wave64(
+        const void * __restrict__ vx_ptr,
+        const block_q8_1 * __restrict__ vy,
+        float * __restrict__ dst,
+        const uint32_t ncols_x,
+        const uint32_t nrows_x,
+        const uint32_t stride_row_x,
+        const uint32_t stride_col_y,
+        const uint32_t stride_col_dst) {
+    const uint32_t row0 = (uint32_t) rpb * blockIdx.x;
+    if (row0 >= nrows_x) {
+        return;
+    }
+
+    const int lane = threadIdx.x;
+    const int wid  = threadIdx.y;
+    const int tid  = (wid << 6) + lane;
+    const uint32_t blk0 = (uint32_t) tid >> 1;
+    const uint32_t qoff = (uint32_t) (tid & 1) << 4;
+    const uint32_t blocks_per_row = ncols_x >> 5;
+    const size_t row_bytes = (size_t) stride_row_x * sizeof(block_q8_0);
+
+    const char * vx = reinterpret_cast<const char *>(vx_ptr);
+    const char * base_x[rpb];
+#pragma unroll
+    for (int i = 0; i < rpb; ++i) {
+        const uint32_t ri = (row0 + (uint32_t) i < nrows_x) ? (row0 + (uint32_t) i) : (nrows_x - 1u);
+        base_x[i] = vx + (size_t) ri * row_bytes;
+    }
+
+    const char * base_y[ncols_dst];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        base_y[j] = reinterpret_cast<const char *>(vy + (size_t) j * stride_col_y);
+    }
+
+    float tmp[ncols_dst][rpb];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+        for (int i = 0; i < rpb; ++i) {
+            tmp[j][i] = 0.0f;
+        }
+    }
+
+    uint32_t off_xd = blk0 * (uint32_t) sizeof(block_q8_0);
+    uint32_t off_xq = off_xd + 2u + qoff;
+    uint32_t off_yd = blk0 * (uint32_t) sizeof(block_q8_1);
+    uint32_t off_yq = off_yd + 4u + qoff;
+
+    for (uint32_t kbx = blk0; kbx < blocks_per_row; kbx += 64u) {
+        int4 vx_q[rpb];
+        uint16_t vx_d[rpb];
+        int4 vy_q[ncols_dst];
+        uint16_t vy_d[ncols_dst];
+
+#pragma unroll
+        for (int i = 0; i < rpb; ++i) {
+            vx_q[i] = *reinterpret_cast<const int4 *>(base_x[i] + off_xq);
+            vx_d[i] = *reinterpret_cast<const uint16_t *>(base_x[i] + off_xd);
+        }
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            vy_q[j] = *reinterpret_cast<const int4 *>(base_y[j] + off_yq);
+            vy_d[j] = *reinterpret_cast<const uint16_t *>(base_y[j] + off_yd);
+        }
+
+        off_xd += 64u * (uint32_t) sizeof(block_q8_0);
+        off_xq += 64u * (uint32_t) sizeof(block_q8_0);
+        off_yd += 64u * (uint32_t) sizeof(block_q8_1);
+        off_yq += 64u * (uint32_t) sizeof(block_q8_1);
+
+        int acc[ncols_dst][rpb];
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+            for (int i = 0; i < rpb; ++i) {
+                acc[j][i] = 0;
+            }
+        }
+
+        auto do_word = [&](auto get_w) {
+            uint32_t xe[rpb], xo[rpb], ye[ncols_dst], yo[ncols_dst];
+#pragma unroll
+            for (int i = 0; i < rpb; ++i) {
+                q8_unpack_i8x4_to_i16x2((uint32_t) get_w(vx_q[i]), xe[i], xo[i]);
+            }
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                q8_unpack_i8x4_to_i16x2((uint32_t) get_w(vy_q[j]), ye[j], yo[j]);
+            }
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+                for (int i = 0; i < rpb; ++i) {
+                    acc[j][i] = q8_dot_vpk_acc(xe[i], xo[i], ye[j], yo[j], acc[j][i]);
+                }
+            }
+        };
+        do_word([](const int4 & v) { return v.x; });
+        do_word([](const int4 & v) { return v.y; });
+        do_word([](const int4 & v) { return v.z; });
+        do_word([](const int4 & v) { return v.w; });
+
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const float d8 = __half2float(*reinterpret_cast<const __half *>(&vy_d[j]));
+#pragma unroll
+            for (int i = 0; i < rpb; ++i) {
+                const float d0 = __half2float(*reinterpret_cast<const __half *>(&vx_d[i]));
+                tmp[j][i] = fmaf(d0 * d8, (float) acc[j][i], tmp[j][i]);
+            }
+        }
+    }
+
+    __shared__ float smem[ncols_dst][rpb][64];
+    if (wid == 1) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+            for (int i = 0; i < rpb; ++i) {
+                smem[j][i][lane] = tmp[j][i];
+            }
+        }
+    }
+    __syncthreads();
+    if (wid != 0) {
+        return;
+    }
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+        for (int i = 0; i < rpb; ++i) {
+            tmp[j][i] += smem[j][i][lane];
+        }
+    }
+
+    warp_reduce_sum_interleaved<64, ncols_dst * rpb>(&tmp[0][0]);
+
+#pragma unroll
+    for (int i = 0; i < rpb; ++i) {
+        if (lane == i && row0 + (uint32_t) i < nrows_x) {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                dst[(size_t) j * stride_col_dst + row0 + (uint32_t) i] = tmp[j][i];
+            }
+        }
+    }
+}
+
 static bool try_launch_q8_0_gcn_saddr_wave64(
         const void * vx, const void * vy, const ggml_cuda_mm_fusion_args_device & fusion, void * dst,
         const ggml_type type_dst, const int ncols_x, const int nrows_x, const int ncols_dst,
@@ -1689,6 +1881,33 @@ static bool try_launch_q8_0_gcn_saddr_wave64(
     const bool has_gate_swiglu = (fusion.gate != nullptr);
     if (has_gate_swiglu && fusion.glu_op != GGML_GLU_OP_SWIGLU) {
         return false;
+    }
+
+    // VOP3P Rapid Packed Math int4 dispatch for N=3..4 on large K>=2048, M>=2048 (unfused):
+    // Eliminates Vega 10 emulated-dp4a VALU bottleneck on N>=3 (46-56 VGPR, 0 spills, bit-exact).
+    // (N=1..2 stays on 16-28 VGPR int2 SDWA where 8-10 waves/SIMD already saturates HBM2.)
+    static const bool enable_vpk = []() {
+        const char * env = getenv("GGML_HIP_Q8_VPK");
+        return !(env != nullptr && env[0] == '0');
+    }();
+    if (enable_vpk && !has_gate_swiglu && ncols_dst >= 3 && ncols_dst <= 4 && ncols_x >= 2048 && nrows_x >= 2048) {
+        uint32_t nblks_v = (uint32_t) (((uint32_t) nrows_x + 1u) / 2u);
+        if (nblks_v >= 1009u && nblks_v <= 1024u) {
+            nblks_v = 1025u;
+        }
+        const dim3 gdims_v(nblks_v, 1, 1);
+        const dim3 bdims_v(64, 2, 1);
+        if (ncols_dst == 3) {
+            mul_mat_vec_q8_0_gcn_vpk_i4_wave64<3, 2><<<gdims_v, bdims_v, 0, stream>>>(
+                vx, (const block_q8_1 *) vy, (float *) dst,
+                ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst);
+        } else {
+            mul_mat_vec_q8_0_gcn_vpk_i4_wave64<4, 2><<<gdims_v, bdims_v, 0, stream>>>(
+                vx, (const block_q8_1 *) vy, (float *) dst,
+                ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
     }
 
     // Choose rpb:
