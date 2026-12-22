@@ -897,7 +897,20 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
+            return 1;
+        }
+        static const uint32_t prompt_group = []() -> uint32_t {
+            const char * env = std::getenv("LLAMA_QWEN4_SEL_GROUP");
+            if (env && env[0]) {
+                int v = std::atoi(env);
+                if (v >= 1 && v <= 32) {
+                    return (uint32_t) v;
+                }
+            }
+            return 2u;
+        }();
+        return prompt_group;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]

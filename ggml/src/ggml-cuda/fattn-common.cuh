@@ -968,6 +968,16 @@ void launch_fattn(
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
     GGML_ASSERT(max_blocks_per_sm > 0);
     int parallel_blocks = max_blocks_per_sm;
+    static const int fa_max_splitk_prefill = []() {
+        const char * env = std::getenv("GGML_HIP_FA_MAX_SPLITK_PREFILL");
+        if (env && env[0]) {
+            return std::atoi(env);
+        }
+        return 1;
+    }();
+    if (fa_max_splitk_prefill > 0 && !stream_k && kv_rows && ntiles_dst >= nsm * max_blocks_per_sm) {
+        parallel_blocks = std::min(parallel_blocks, fa_max_splitk_prefill);
+    }
 
     const int64_t n_kv = use_sparse ? n_kv_max : n_kv_cols;
     const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.

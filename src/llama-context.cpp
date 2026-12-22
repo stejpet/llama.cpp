@@ -979,6 +979,7 @@ llama_context * llama_context::sched_shared_parent() const {
         return nullptr;
     }
 
+
     bool ok = parent->sched != nullptr && parent->backend_ptrs.size() == backend_ptrs.size();
 
     for (size_t i = 0; ok && i < backend_ptrs.size(); i++) {
@@ -1249,12 +1250,13 @@ void llama_context::synchronize() {
         if (!waited || decode_pending_host_d2h) {
             ggml_backend_sched_synchronize(cur_sched());
         }
-        if (waited && ev_h_nextn_written_recorded && logits_topk_in_graph_backend == h_nextn_backend) {
+        const int32_t wslot = h_nextn_write_slot;
+        if (waited && ev_h_nextn_written_recorded[wslot] && logits_topk_in_graph_backend == h_nextn_backend) {
             static const bool coh_nextn_skip = []() {
                 const char * e = std::getenv("LLAMA_MTP_COH_NEXTN_SKIP_SYNC");
                 return !(e && e[0] == '0' && e[1] == '\0');
             }();
-            h_nextn_written_coh_ready = coh_nextn_skip;
+            h_nextn_written_coh_ready[wslot] = coh_nextn_skip;
         }
         decode_pending_host_d2h = false;
         active_sched_busy       = false;
@@ -1976,8 +1978,15 @@ bool llama_context::h_nextn_dev_alloc() {
         h_nextn_backend = nullptr;
         buf_h_nextn_dev.reset();
         ctx_h_nextn_dev.reset();
-        ev_h_nextn_written_recorded = false;
-        ev_h_nextn_read_recorded    = false;
+        for (int32_t si = 0; si < H_NEXTN_MAX_SLOTS; ++si) {
+            ev_h_nextn_written_recorded[si] = false;
+            ev_h_nextn_read_recorded[si]    = false;
+            h_nextn_written_coh_ready[si]   = false;
+        }
+        h_nextn_n_slots    = 1;
+        h_nextn_write_slot = 0;
+        h_nextn_read_slot  = 0;
+        h_nextn_row_offset = 0;
     };
 
     // __func__ inside the lambda would be "operator()"
@@ -2008,28 +2017,49 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
+    static const int32_t mtp_coalesce_req = []() -> int32_t {
+        const char * env = std::getenv("LLAMA_MTP_PREFILL_COALESCE");
+        if (env && env[0]) {
+            int v = std::atoi(env);
+            if (v <= 1) return 1;
+            return v > H_NEXTN_MAX_SLOTS ? H_NEXTN_MAX_SLOTS : v;
+        }
+        return H_NEXTN_MAX_SLOTS;
+    }();
+    int32_t max_slots_by_batch = cparams.n_batch > 0 ? std::max<int32_t>(1, 8192 / (int32_t) cparams.n_batch) : 1;
+    h_nextn_n_slots = cparams.pipeline_parallel ? std::min<int32_t>(mtp_coalesce_req, std::min<int32_t>(H_NEXTN_MAX_SLOTS, max_slots_by_batch)) : 1;
+    const int64_t n_data_rows = (int64_t) h_nextn_n_slots * cparams.n_batch;
+
+    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), n_data_rows + cparams.n_seq_max);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
+    if (!buf_h_nextn_dev && h_nextn_n_slots > 1) {
+        h_nextn_n_slots = 1;
+        ctx_h_nextn_dev.reset(ggml_init(params));
+        h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
+        ggml_set_name(h_nextn_dev, "h_nextn_dev");
+        buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
+    }
     if (!buf_h_nextn_dev) {
         return fail("failed to allocate the h_nextn device buffer");
     }
 
-    if (!ev_h_nextn_written) {
-        ev_h_nextn_written.reset(ggml_backend_event_new(h_nextn_dev_dev));
-        ev_h_nextn_read.reset(ggml_backend_event_new(h_nextn_dev_dev));
-    }
-    if (!ev_h_nextn_written || !ev_h_nextn_read) {
-        return fail("the device has no events");
+    for (int32_t si = 0; si < H_NEXTN_MAX_SLOTS; ++si) {
+        if (!ev_h_nextn_written[si]) {
+            ev_h_nextn_written[si].reset(ggml_backend_event_new(h_nextn_dev_dev));
+            ev_h_nextn_read[si].reset(ggml_backend_event_new(h_nextn_dev_dev));
+        }
+        if (!ev_h_nextn_written[si] || !ev_h_nextn_read[si]) {
+            return fail("the device has no events");
+        }
     }
 
-    // Zero-initialize the pending_h tail slots [n_batch .. n_batch + n_seq_max) so device-resident
-    // pending_h starts identically to host pending_h (all zeros).
-    ggml_backend_tensor_memset(h_nextn_dev, 0, (size_t) cparams.n_batch * h_nextn_dev->nb[1], (size_t) cparams.n_seq_max * h_nextn_dev->nb[1]);
+    const int64_t tail_row0 = (int64_t) h_nextn_n_slots * cparams.n_batch;
+    ggml_backend_tensor_memset(h_nextn_dev, 0, (size_t) tail_row0 * h_nextn_dev->nb[1], (size_t) cparams.n_seq_max * h_nextn_dev->nb[1]);
 
-    LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB\n", __func__,
-            ggml_backend_buffer_name(buf_h_nextn_dev.get()), ggml_backend_buffer_get_size(buf_h_nextn_dev.get())/1024.0/1024.0);
+    LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB (slots = %d)\n", __func__,
+            ggml_backend_buffer_name(buf_h_nextn_dev.get()), ggml_backend_buffer_get_size(buf_h_nextn_dev.get())/1024.0/1024.0, h_nextn_n_slots);
 
     return true;
 }
@@ -2051,17 +2081,33 @@ bool llama_context::set_embeddings_nextn_dev(bool value) {
     return h_nextn_dev_alloc() && cparams.embeddings_nextn_dev == value;
 }
 
+void llama_context::set_h_nextn_write_slot(int32_t write_slot) {
+    GGML_ASSERT(write_slot >= 0 && write_slot < h_nextn_n_slots);
+    h_nextn_write_slot = write_slot;
+    h_nextn_row_offset = (int64_t) write_slot * cparams.n_batch;
+}
+
+void llama_context::set_h_nextn_read_slot(int32_t read_slot) {
+    GGML_ASSERT(read_slot >= 0 && read_slot < h_nextn_n_slots);
+    h_nextn_read_slot = read_slot;
+}
+
 bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) {
     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
         return false;
     }
-    if (row0 + n_rows > (int64_t) cparams.n_batch && ev_h_nextn_read_recorded) {
-        // Tail rows [n_batch .. n_batch + n_seq_max) may be written asynchronously on the reader's stream
-        ggml_backend_event_synchronize(ev_h_nextn_read.get());
+    const int64_t n_data_rows = (int64_t) h_nextn_n_slots * cparams.n_batch;
+    if (row0 + n_rows > n_data_rows) {
+        for (int32_t si = 0; si < h_nextn_n_slots; ++si) {
+            if (ev_h_nextn_read_recorded[si]) {
+                ggml_backend_event_synchronize(ev_h_nextn_read[si].get());
+            }
+        }
     }
-    if (ev_h_nextn_written_recorded) {
-        if (!h_nextn_written_coh_ready) {
-            ggml_backend_event_synchronize(ev_h_nextn_written.get());
+    const int32_t rslot = row0 < n_data_rows ? (int32_t)(row0 / cparams.n_batch) : h_nextn_read_slot;
+    if (ev_h_nextn_written_recorded[rslot]) {
+        if (!h_nextn_written_coh_ready[rslot]) {
+            ggml_backend_event_synchronize(ev_h_nextn_written[rslot].get());
         }
     } else {
         synchronize();
@@ -2074,9 +2120,10 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
         return false;
     }
-    // a reader may still read these rows
-    if (ev_h_nextn_read_recorded) {
-        ggml_backend_event_synchronize(ev_h_nextn_read.get());
+    for (int32_t si = 0; si < h_nextn_n_slots; ++si) {
+        if (ev_h_nextn_read_recorded[si]) {
+            ggml_backend_event_synchronize(ev_h_nextn_read[si].get());
+        }
     }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
     return true;
@@ -2098,9 +2145,11 @@ bool llama_context::copy_h_nextn_rows(llama_context * ctx_reader, int64_t src_ro
     if (!d2d_fn) {
         return false;
     }
-    if (ev_h_nextn_written_recorded) {
-        if (!h_nextn_written_coh_ready) {
-            ggml_backend_event_wait(reader_backend, ev_h_nextn_written.get());
+    const int64_t n_data_rows = (int64_t) h_nextn_n_slots * cparams.n_batch;
+    const int32_t rslot = src_row0 < n_data_rows ? (int32_t)(src_row0 / cparams.n_batch) : h_nextn_read_slot;
+    if (ev_h_nextn_written_recorded[rslot]) {
+        if (!h_nextn_written_coh_ready[rslot]) {
+            ggml_backend_event_wait(reader_backend, ev_h_nextn_written[rslot].get());
         }
     } else {
         synchronize();
@@ -2111,8 +2160,8 @@ bool llama_context::copy_h_nextn_rows(llama_context * ctx_reader, int64_t src_ro
     if (!d2d_fn(reader_backend, dst_ptr, src_ptr, (size_t) n_rows * row_bytes)) {
         return false;
     }
-    ggml_backend_event_record(ev_h_nextn_read.get(), reader_backend);
-    ev_h_nextn_read_recorded = true;
+    ggml_backend_event_record(ev_h_nextn_read[rslot].get(), reader_backend);
+    ev_h_nextn_read_recorded[rslot] = true;
     ctx_reader->mark_sched_busy();
     return true;
 }
@@ -3085,24 +3134,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // ordering for the h_nextn device buffer, as for the layer input buffer
     llama_context * state_src     = has_state_row ? cparams.ctx_state_src : nullptr;
     ggml_backend_t  state_backend = nullptr;
+    const int32_t   state_rslot   = state_src ? state_src->h_nextn_read_slot : 0;
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
-        if (state_src->ev_h_nextn_written_recorded) {
-            if (!state_src->h_nextn_written_coh_ready) {
+        if (state_src->ev_h_nextn_written_recorded[state_rslot]) {
+            if (!state_src->h_nextn_written_coh_ready[state_rslot]) {
                 if (state_backend) {
-                    ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
+                    ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written[state_rslot].get());
                 } else {
-                    ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+                    ggml_backend_event_synchronize(state_src->ev_h_nextn_written[state_rslot].get());
                 }
             }
         } else {
             state_src->synchronize();
         }
     }
-    h_nextn_written_coh_ready = false;
+    const int32_t write_h_slot = h_nextn_write_slot;
+    h_nextn_written_coh_ready[write_h_slot] = false;
+    h_nextn_row_offset = (int64_t) write_h_slot * cparams.n_batch;
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
-    if (write_h_nextn && ev_h_nextn_read_recorded) {
-        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    if (write_h_nextn && ev_h_nextn_read_recorded[write_h_slot]) {
+        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read[write_h_slot].get());
     }
 
     decode_pending_host_d2h = false;
@@ -3385,13 +3437,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
     }
     if (write_h_nextn) {
-        ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
-        ev_h_nextn_written_recorded = true;
+        ggml_backend_event_record(ev_h_nextn_written[write_h_slot].get(), h_nextn_backend);
+        ev_h_nextn_written_recorded[write_h_slot] = true;
     }
     if (state_src) {
         if (state_backend) {
-            ggml_backend_event_record(state_src->ev_h_nextn_read.get(), state_backend);
-            state_src->ev_h_nextn_read_recorded = true;
+            ggml_backend_event_record(state_src->ev_h_nextn_read[state_rslot].get(), state_backend);
+            state_src->ev_h_nextn_read_recorded[state_rslot] = true;
         } else {
             synchronize();
         }
@@ -3944,6 +3996,7 @@ llm_graph_params llama_context::graph_params(
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.h_nextn_row_offset =*/ cparams.embeddings_nextn_dev ? &h_nextn_row_offset : nullptr,
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
@@ -5701,6 +5754,18 @@ bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_copy_embeddings_nextn_rows(llama_context * ctx, llama_context * ctx_reader, int64_t src_row0, int64_t dst_row0, int64_t n_rows) {
     return ctx->copy_h_nextn_rows(ctx_reader, src_row0, dst_row0, n_rows);
+}
+
+int32_t llama_get_embeddings_nextn_n_slots(const llama_context * ctx) {
+    return ctx->get_h_nextn_n_slots();
+}
+
+void llama_set_embeddings_nextn_write_slot(llama_context * ctx, int32_t write_slot) {
+    ctx->set_h_nextn_write_slot(write_slot);
+}
+
+void llama_set_embeddings_nextn_read_slot(llama_context * ctx, int32_t read_slot) {
+    ctx->set_h_nextn_read_slot(read_slot);
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {

@@ -380,6 +380,7 @@ struct server_slot {
     uint64_t     preempt_epoch = 0;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
+        if (spec) { common_speculative_flush(spec); }
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -422,6 +423,7 @@ struct server_slot {
     }
 
     void prompt_clear() {
+        if (spec) { common_speculative_flush(spec); }
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
@@ -3046,6 +3048,7 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
+        if (spec) { common_speculative_flush(spec.get()); }
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
@@ -3180,7 +3183,7 @@ private:
         // the slot file does not check the draft context - test-load one draft checkpoint, drop the draft data if it does not fit
         if (ctx_dft != nullptr && !checkpoints.empty() && !checkpoints.back()->data_dft.empty()) {
             const bool ok = checkpoints.back()->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+            if (spec) { common_speculative_flush(spec.get()); } llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
             if (!ok) {
                 SLT_WRN(slot, "draft context checkpoint data in '%s' does not match the draft context - dropped\n", filepath.c_str());
                 for (auto & cur : checkpoints) {
@@ -3204,6 +3207,7 @@ private:
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
         if (ctx_dft != nullptr) {
+            if (spec) { common_speculative_flush(spec.get()); }
             data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
             llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
         }
@@ -3235,7 +3239,7 @@ private:
     // the draft starts empty unless the file holds a draft state that fits the draft context
     size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot) const {
         if (ctx_dft != nullptr) {
-            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+            if (spec) { common_speculative_flush(spec.get()); } llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
         }
         std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
         const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
@@ -3261,7 +3265,7 @@ private:
             if (ctx_dft == nullptr ||
                 llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != data_dft.size()) {
                 if (ctx_dft != nullptr) {
-                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                    if (spec) { common_speculative_flush(spec.get()); } llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
                 }
                 SLT_WRN(slot, "draft state in '%s' does not match the draft context - dropped\n", filepath.c_str());
                 return n_read;
@@ -4294,6 +4298,7 @@ private:
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
+                if (spec) { common_speculative_flush(spec.get()); }
                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
                 }
@@ -5190,6 +5195,7 @@ private:
         });
 
         if (ret != 0) {
+            if (spec) { common_speculative_flush(spec.get()); }
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
             // get a cell and no smaller batch can fit: make room by pausing a request.
             // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
@@ -5290,6 +5296,7 @@ private:
                     // children with their own prompt are started at the end of the shared prefix
                     GGML_ASSERT(slot.task->n_tokens_shared == 0);
 
+                    if (spec) { common_speculative_flush(spec.get()); }
                     slot.copy_state_to(*child);
                     child->state = SLOT_STATE_DONE_PROMPT;
                 }

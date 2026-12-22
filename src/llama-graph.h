@@ -184,6 +184,7 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * idxs = nullptr; // I64 [n_batch]
+    const int64_t * row_offset_ptr = nullptr;
 };
 
 class llm_graph_input_pos : public llm_graph_input_i {
@@ -909,6 +910,7 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+    const int64_t * h_nextn_row_offset = nullptr;
     const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -1188,6 +1190,7 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+    const int64_t * h_nextn_row_offset = nullptr;
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;

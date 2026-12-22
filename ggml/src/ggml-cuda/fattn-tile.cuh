@@ -225,12 +225,12 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 256, 256,  4, 256, 2,  64, 128)
     // F16 KV at DKQ=DV=256 on gfx900: occ=2 caps VGPRs at 128 and spills 100-2724 B/thread to HBM scratch!
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 256, 256,  8, 256, 1,  32,  64)
-    GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 256, 256, 16, 256, 1,  32,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 256, 256, 16, 256, 1,  64,  64)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 256, 256, 32, 256, 1,  32,  32)
 
     // Q8_0 KV at DKQ=DV=256 on gfx900: occ=1 avoids 128-VGPR spill cap; nbatch_fa=32 doubles split-K parallelism at decode!
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0, 256, 256,  8, 256, 1,  32,  64)
-    GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0, 256, 256, 16, 256, 1,  32,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0, 256, 256, 16, 256, 1,  64,  64)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0, 256, 256, 32, 256, 1,  32,  64)
 
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 320, 256, 32, 512, 1, 128,  64)

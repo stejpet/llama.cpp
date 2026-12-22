@@ -258,8 +258,9 @@ void llm_graph_input_batch_idxs::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(ggml_backend_buffer_is_host(idxs->buffer));
 
     int64_t * data = (int64_t *) idxs->data;
+    const int64_t off = row_offset_ptr ? *row_offset_ptr : 0;
     for (int64_t i = 0; i < n_tokens; ++i) {
-        data[i] = ubatch->data->batch_idxs[i];
+        data[i] = ubatch->data->batch_idxs[i] + off;
     }
 }
 
@@ -1811,6 +1812,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    h_nextn_row_offset(params.h_nextn_row_offset),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
     cb_func          (params.cb),
@@ -4811,6 +4813,7 @@ void llm_graph_context::build_h_nextn_dev() const {
     GGML_ASSERT(src->ne[0] == h_nextn_dev->ne[0] && ggml_nrows(src) == n_tokens);
 
     auto inp = std::make_unique<llm_graph_input_batch_idxs>();
+    inp->row_offset_ptr = h_nextn_row_offset;
 
     inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
     ggml_set_input(inp->idxs);

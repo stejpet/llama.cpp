@@ -139,6 +139,9 @@ struct llama_context {
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
     bool copy_h_nextn_rows(llama_context * ctx_reader, int64_t src_row0, int64_t dst_row0, int64_t n_rows);
+    int32_t get_h_nextn_n_slots() const { return h_nextn_n_slots; }
+    void    set_h_nextn_write_slot(int32_t write_slot);
+    void    set_h_nextn_read_slot (int32_t read_slot);
     void mark_sched_busy() { active_sched_busy = true; }
 
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
@@ -572,11 +575,16 @@ private:
     ggml_tensor *           h_nextn_dev = nullptr;
     ggml_backend_dev_t      h_nextn_dev_dev = nullptr;
     ggml_backend_t          h_nextn_backend = nullptr;
-    ggml_backend_event_ptr  ev_h_nextn_written;
-    ggml_backend_event_ptr  ev_h_nextn_read;
-    bool ev_h_nextn_written_recorded = false;
-    bool h_nextn_written_coh_ready   = false;
-    bool ev_h_nextn_read_recorded    = false;
+    static constexpr int32_t H_NEXTN_MAX_SLOTS = 4;
+    ggml_backend_event_ptr  ev_h_nextn_written[H_NEXTN_MAX_SLOTS];
+    ggml_backend_event_ptr  ev_h_nextn_read[H_NEXTN_MAX_SLOTS];
+    bool    ev_h_nextn_written_recorded[H_NEXTN_MAX_SLOTS] = {};
+    bool    h_nextn_written_coh_ready[H_NEXTN_MAX_SLOTS]   = {};
+    bool    ev_h_nextn_read_recorded[H_NEXTN_MAX_SLOTS]    = {};
+    int32_t h_nextn_n_slots    = 1;
+    int32_t h_nextn_write_slot = 0;
+    int32_t h_nextn_read_slot  = 0;
+    int64_t h_nextn_row_offset = 0;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

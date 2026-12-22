@@ -64,11 +64,51 @@ static __global__ void pad_f32(const float * src, size_t s00, size_t s01, size_t
 }
 
 
+static __global__ void pad_f32_vec4(
+        const float4 * __restrict__ src, size_t s01_4, size_t s02_4, size_t s03_4,
+        float4 * __restrict__ dst,
+        const int lp1, const int rp1, const int lp2, const int rp2, const int lp3, const int rp3,
+        const int ne0_4, const int ne1, const int ne2, const int ne3) {
+    const int64_t total = (int64_t) ne0_4 * ne1 * ne2 * ne3;
+    const int64_t stride = (int64_t) blockDim.x * gridDim.x;
+    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const int i0 = (int)(idx % ne0_4);
+        int64_t t    = idx / ne0_4;
+        const int i1 = (int)(t % ne1);
+        t /= ne1;
+        const int i2 = (int)(t % ne2);
+        const int i3 = (int)(t / ne2);
+        if (i1 >= lp1 && i1 < ne1 - rp1 && i2 >= lp2 && i2 < ne2 - rp2 && i3 >= lp3 && i3 < ne3 - rp3) {
+            const int64_t src_idx = (int64_t)(i3 - lp3) * s03_4 + (int64_t)(i2 - lp2) * s02_4 + (int64_t)(i1 - lp1) * s01_4 + i0;
+            dst[idx] = src[src_idx];
+        } else {
+            dst[idx] = z4;
+        }
+    }
+}
+
 static void pad_f32_cuda(const float * src, size_t s00, size_t s01, size_t s02, size_t s03, float * dst,
     const int lp0, const int rp0, const int lp1, const int rp1,
     const int lp2, const int rp2, const int lp3, const int rp3,
     const int ne0, const int ne1, const int ne2, const int ne3,
     const bool circular, cudaStream_t stream) {
+    static const bool use_vec4 = []() {
+        const char * env = std::getenv("GGML_HIP_PAD_VEC4");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    if (use_vec4 && !circular && s00 == 1 && lp0 == 0 && rp0 == 0 &&
+        (ne0 & 3) == 0 && (s01 & 3) == 0 && (s02 & 3) == 0 && (s03 & 3) == 0 &&
+        (((uintptr_t) src & 15) == 0) && (((uintptr_t) dst & 15) == 0)) {
+        const int ne0_4 = ne0 >> 2;
+        const int64_t total = (int64_t) ne0_4 * ne1 * ne2 * ne3;
+        const int threads = 256;
+        const int blocks = (int) std::min<int64_t>((total + threads - 1) / threads, 65535);
+        pad_f32_vec4<<<blocks, threads, 0, stream>>>(
+            (const float4 *) src, s01 >> 2, s02 >> 2, s03 >> 2,
+            (float4 *) dst, lp1, rp1, lp2, rp2, lp3, rp3, ne0_4, ne1, ne2, ne3);
+        return;
+    }
     int  num_blocks = (ne0 + CUDA_PAD_BLOCK_SIZE - 1) / CUDA_PAD_BLOCK_SIZE;
     dim3 gridDim(num_blocks, std::min(ne1, 65535), std::min(ne2 * ne3, 65535));
     pad_f32<<<gridDim, CUDA_PAD_BLOCK_SIZE, 0, stream>>>(src, s00, s01, s02, s03, dst,
