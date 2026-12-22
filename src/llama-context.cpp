@@ -2024,6 +2024,10 @@ bool llama_context::h_nextn_dev_alloc() {
         return fail("the device has no events");
     }
 
+    // Zero-initialize the pending_h tail slots [n_batch .. n_batch + n_seq_max) so device-resident
+    // pending_h starts identically to host pending_h (all zeros).
+    ggml_backend_tensor_memset(h_nextn_dev, 0, (size_t) cparams.n_batch * h_nextn_dev->nb[1], (size_t) cparams.n_seq_max * h_nextn_dev->nb[1]);
+
     LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB\n", __func__,
             ggml_backend_buffer_name(buf_h_nextn_dev.get()), ggml_backend_buffer_get_size(buf_h_nextn_dev.get())/1024.0/1024.0);
 
@@ -2051,6 +2055,10 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) 
     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
         return false;
     }
+    if (row0 + n_rows > (int64_t) cparams.n_batch && ev_h_nextn_read_recorded) {
+        // Tail rows [n_batch .. n_batch + n_seq_max) may be written asynchronously on the reader's stream
+        ggml_backend_event_synchronize(ev_h_nextn_read.get());
+    }
     if (ev_h_nextn_written_recorded) {
         if (!h_nextn_written_coh_ready) {
             ggml_backend_event_synchronize(ev_h_nextn_written.get());
@@ -2071,6 +2079,41 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
     }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+    return true;
+}
+
+bool llama_context::copy_h_nextn_rows(llama_context * ctx_reader, int64_t src_row0, int64_t dst_row0, int64_t n_rows) {
+    if (h_nextn_dev == nullptr || ctx_reader == nullptr || h_nextn_dev_dev == nullptr ||
+            src_row0 < 0 || dst_row0 < 0 || n_rows <= 0 ||
+            src_row0 + n_rows > h_nextn_dev->ne[1] || dst_row0 + n_rows > h_nextn_dev->ne[1]) {
+        return false;
+    }
+    ggml_backend_t reader_backend = ctx_reader->backend_from_dev(h_nextn_dev_dev);
+    if (reader_backend == nullptr) {
+        return false;
+    }
+    using d2d_fn_t = bool (*)(ggml_backend_t, void *, const void *, size_t);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(h_nextn_dev_dev);
+    auto d2d_fn = reg ? (d2d_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_memcpy_d2d_async") : nullptr;
+    if (!d2d_fn) {
+        return false;
+    }
+    if (ev_h_nextn_written_recorded) {
+        if (!h_nextn_written_coh_ready) {
+            ggml_backend_event_wait(reader_backend, ev_h_nextn_written.get());
+        }
+    } else {
+        synchronize();
+    }
+    const size_t row_bytes = h_nextn_dev->nb[1];
+    const char * src_ptr = (const char *) h_nextn_dev->data + (size_t) src_row0 * row_bytes;
+    char       * dst_ptr = (char *)       h_nextn_dev->data + (size_t) dst_row0 * row_bytes;
+    if (!d2d_fn(reader_backend, dst_ptr, src_ptr, (size_t) n_rows * row_bytes)) {
+        return false;
+    }
+    ggml_backend_event_record(ev_h_nextn_read.get(), reader_backend);
+    ev_h_nextn_read_recorded = true;
+    ctx_reader->mark_sched_busy();
     return true;
 }
 
@@ -2382,17 +2425,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     logits_lazy_backend   = nullptr;
     logits_lazy_n_outputs = 0;
 
-    // Switching schedulers sharing the same galloc buffer pool requires prior work to finish first.
-    if (active_sched != nullptr && active_sched != use_sched) {
-        static const bool sync_fast = []() {
-            const char * env = std::getenv("LLAMA_SYNC_FAST");
-            return !(env && env[0] == '0' && env[1] == '\0');
-        }();
-        if (!sync_fast || active_sched_busy) {
-            ggml_backend_sched_synchronize(active_sched);
-            active_sched_busy = false;
-        }
-    }
+    ggml_backend_sched_t prev_sched = active_sched;
     active_sched = use_sched;
 
     auto * gf = res->get_gf();
@@ -2402,9 +2435,31 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     const bool slot_active = dslot ? dslot->active : (gf_res_prev_active == res);
+    const bool will_reuse  = !graph_reuse_disable && slot_active && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(use_sched);
+
+    // Switching schedulers sharing the same galloc buffer pool requires prior work to finish first,
+    // UNLESS both schedulers reuse existing allocations on the exact same single ROCm stream with
+    // host-staged inputs (e.g. ctx_dft dft_process -> dft_draft_1), where GPU stream FIFO order
+    // already serializes the two graphs without a blocking host hipStreamSynchronize.
+    if (prev_sched != nullptr && prev_sched != use_sched) {
+        static const bool sync_fast = []() {
+            const char * env = std::getenv("LLAMA_SYNC_FAST");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        static const bool dft_nosync_switch = []() {
+            const char * env = std::getenv("LLAMA_MTP_DFT_NOSYNC_SWITCH");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        const bool can_skip_sync = dft_nosync_switch && will_reuse &&
+            ggml_backend_sched_can_switch_nosync(prev_sched, use_sched);
+        if (!can_skip_sync && (!sync_fast || active_sched_busy)) {
+            ggml_backend_sched_synchronize(prev_sched);
+            active_sched_busy = false;
+        }
+    }
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && slot_active && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(use_sched)) {
+    if (will_reuse) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -2453,15 +2508,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
+    static const bool host_phase_timing = []() {
+        const char * env = std::getenv("LLAMA_HOST_PHASE_TIMING");
+        return env && env[0] == '1' && env[1] == '\0';
+    }();
+    const int64_t t_pt_set_beg = host_phase_timing ? ggml_time_us() : 0;
+
     // set the input data for the input tensors
     {
-        //const auto t_start_us = ggml_time_us();
-
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
-
-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
+    const int64_t t_pt_set_end = host_phase_timing ? ggml_time_us() : 0;
 
     logits_topk_in_graph_armed   = false;
     logits_topk_in_graph_pending = false;
@@ -2514,7 +2572,28 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
+    const int64_t t_pt_cmp_beg = host_phase_timing ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (host_phase_timing && ubatch.n_tokens <= 8) {
+        const int64_t t_pt_cmp_end = ggml_time_us();
+        struct phase_acc {
+            int64_t n = 0;
+            int64_t sum_set = 0;
+            int64_t sum_cmp = 0;
+        };
+        static phase_acc acc_tgt, acc_dft;
+        auto & acc = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) ? acc_dft : acc_tgt;
+        acc.n++;
+        acc.sum_set += (t_pt_set_end - t_pt_set_beg);
+        acc.sum_cmp += (t_pt_cmp_end - t_pt_cmp_beg);
+        if ((acc.n % 100) == 0) {
+            fprintf(stderr, "host_phase[%s] n=%lld avg set_inputs=%.1f us graph_compute=%.1f us\n",
+                    (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) ? "dft" : "tgt",
+                    (long long) acc.n,
+                    (double) acc.sum_set / acc.n,
+                    (double) acc.sum_cmp / acc.n);
+        }
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3010,7 +3089,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
         if (state_src->ev_h_nextn_written_recorded) {
             if (!state_src->h_nextn_written_coh_ready) {
-                ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+                if (state_backend) {
+                    ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
+                } else {
+                    ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+                }
             }
         } else {
             state_src->synchronize();
@@ -5614,6 +5697,10 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
     return ctx->set_h_nextn_rows(row0, n_rows, data);
+}
+
+bool llama_copy_embeddings_nextn_rows(llama_context * ctx, llama_context * ctx_reader, int64_t src_row0, int64_t dst_row0, int64_t n_rows) {
+    return ctx->copy_h_nextn_rows(ctx_reader, src_row0, dst_row0, n_rows);
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {

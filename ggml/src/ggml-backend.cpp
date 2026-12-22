@@ -2304,6 +2304,29 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return false;
     }
 
+    // On ROCm/HIP, small (<= 256 KiB) contiguous CPU->GPU split inputs (e.g. CPU-computed
+    // embeddings, PLE, views/reshapes) can be staged into pinned memory on split_backend's
+    // compute stream via set_tensor_async without blocking on split_backend: the async copy
+    // runs in FIFO order on split_backend's stream after any prior compute.
+    if (!ggml_backend_sched_is_host_weight(input)) {
+        const size_t nbytes_in = ggml_nbytes(input);
+        ggml_backend_buffer_t dst_buf = input_cpy->view_src ? input_cpy->view_src->buffer : input_cpy->buffer;
+        if (split_backend->iface.set_tensor_async != NULL &&
+                ggml_backend_buffer_is_host(input_buf) &&
+                !ggml_backend_buffer_is_host(dst_buf) &&
+                nbytes_in > 0 && nbytes_in <= 262144 &&
+                input->type == input_cpy->type &&
+                ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) &&
+                strncmp(ggml_backend_name(split_backend), "ROCm", 4) == 0) {
+            if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+            }
+            ggml_backend_synchronize(input_backend);
+            ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, nbytes_in);
+            return false;
+        }
+    }
+
     // wait for the split backend to finish using the input before overwriting it
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
@@ -2314,26 +2337,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
         return false;
-    }
-
-    // On ROCm/HIP, small (<= 256 KiB) contiguous CPU->GPU split inputs (e.g. CPU-computed
-    // embeddings, PLE, views/reshapes) can be staged into pinned memory on split_backend's
-    // compute stream via set_tensor_async instead of falling back to sync ggml_backend_tensor_copy()
-    // on cudaStreamPerThread (which forced blocking hipStreamSynchronize flushes mid-split).
-    {
-        const size_t nbytes_in = ggml_nbytes(input);
-        ggml_backend_buffer_t dst_buf = input_cpy->view_src ? input_cpy->view_src->buffer : input_cpy->buffer;
-        if (split_backend->iface.set_tensor_async != NULL &&
-                ggml_backend_buffer_is_host(input_buf) &&
-                !ggml_backend_buffer_is_host(dst_buf) &&
-                nbytes_in > 0 && nbytes_in <= 262144 &&
-                input->type == input_cpy->type &&
-                ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) &&
-                strncmp(ggml_backend_name(split_backend), "ROCm", 4) == 0) {
-            ggml_backend_synchronize(input_backend);
-            ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, nbytes_in);
-            return false;
-        }
     }
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
@@ -2809,6 +2812,72 @@ ggml_backend_sched_t ggml_backend_sched_new_child(
 bool ggml_backend_sched_can_reuse(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     return sched->is_alloc && ggml_gallocr_can_reuse(sched->galloc);
+}
+
+bool ggml_backend_sched_can_switch_nosync(ggml_backend_sched_t prev_sched, ggml_backend_sched_t next_sched) {
+    if (!prev_sched || !next_sched || !prev_sched->is_alloc || !next_sched->is_alloc) {
+        return false;
+    }
+    if (prev_sched->n_splits <= 0 || next_sched->n_splits <= 0) {
+        return false;
+    }
+    static const bool hip_async_h2d = []() {
+        const char * env = getenv("GGML_HIP_ASYNC_H2D");
+        return !(env && atoi(env) == 0);
+    }();
+    if (!hip_async_h2d) {
+        return false;
+    }
+    auto get_single_rocm_tail = [](ggml_backend_sched_t s) -> ggml_backend_t {
+        ggml_backend_t rocm_b = NULL;
+        for (int i = 0; i < s->n_splits; i++) {
+            ggml_backend_t b = s->backends[s->splits[i].backend_id];
+            const bool is_cpu  = ggml_backend_dev_type(ggml_backend_get_device(b)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+            const bool is_rocm = strncmp(ggml_backend_name(b), "ROCm", 4) == 0;
+            if (is_cpu) {
+                // CPU splits must precede the single ROCm split (never read GPU outputs after it)
+                if (rocm_b != NULL) {
+                    return NULL;
+                }
+            } else if (is_rocm) {
+                if (rocm_b != NULL && rocm_b != b) {
+                    return NULL;
+                }
+                rocm_b = b;
+            } else {
+                return NULL;
+            }
+        }
+        return rocm_b;
+    };
+    ggml_backend_t b_prev = get_single_rocm_tail(prev_sched);
+    ggml_backend_t b_next = get_single_rocm_tail(next_sched);
+    if (b_prev == NULL || b_prev != b_next) {
+        return false;
+    }
+    // Verify all original GGML_TENSOR_FLAG_INPUT tensors of next_sched reside on host buffers
+    // (checking graph_inputs and split->inputs[].tensor rather than sched->graph.leafs, which
+    // also contains internal GPU input_cpy duplicates).
+    auto is_host_tensor = [](const struct ggml_tensor * t) -> bool {
+        ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+        return buf != NULL && ggml_backend_buffer_is_host(buf);
+    };
+    for (int i = 0; i < next_sched->n_graph_inputs; i++) {
+        const struct ggml_tensor * inp = next_sched->graph_inputs[i];
+        if (inp && (inp->flags & GGML_TENSOR_FLAG_INPUT) && !is_host_tensor(inp)) {
+            return false;
+        }
+    }
+    for (int i = 0; i < next_sched->n_splits; i++) {
+        const struct ggml_backend_sched_split * split = &next_sched->splits[i];
+        for (int j = 0; j < split->n_inputs; j++) {
+            const struct ggml_tensor * inp = split->inputs[j].tensor;
+            if (inp && (inp->flags & GGML_TENSOR_FLAG_INPUT) && !is_host_tensor(inp)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {

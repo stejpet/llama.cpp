@@ -369,6 +369,9 @@ extern "C" {
 
     // Returns false if not allocated yet, or if a scheduler that uses the same buffers reallocated them since: build and allocate the graph again
     GGML_API bool                 ggml_backend_sched_can_reuse(ggml_backend_sched_t sched);
+    // Returns true if switching from prev_sched to next_sched on a shared galloc pool is stream-ordered
+    // without host synchronization (single shared ROCm stream + CPU-only splits + host-staged inputs).
+    GGML_API bool                 ggml_backend_sched_can_switch_nosync(ggml_backend_sched_t prev_sched, ggml_backend_sched_t next_sched);
 
     GGML_API int                  ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched);
     GGML_API ggml_backend_t       ggml_backend_sched_get_backend(ggml_backend_sched_t sched, int i);
