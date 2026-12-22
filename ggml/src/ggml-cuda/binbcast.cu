@@ -349,6 +349,77 @@ static __global__ void k_bin_cont_f32_vec4(
         dst[i] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
     }
 }
+
+// Row-scalar broadcast: src0 & dst contiguous [ne0, nrows], src1 contiguous [1, nrows] (e.g. ffn_shexp * shared_gate, PLE v3 * gate)
+template <float (*bin_op)(const float, const float)>
+static __global__ void k_bin_bcast_row_scalar_f32_vec4(
+        const float4 * __restrict__ src0,
+        const float  * __restrict__ src1,
+              float4 * __restrict__ dst,
+        const uint32_t ne0_4,
+        const uint32_t nrows) {
+    for (uint32_t row = blockIdx.y; row < nrows; row += gridDim.y) {
+        const float b = src1[row];
+        const float4 * a_row = src0 + (size_t) row * ne0_4;
+        float4       * d_row = dst  + (size_t) row * ne0_4;
+        for (uint32_t c = blockIdx.x * blockDim.x + threadIdx.x; c < ne0_4; c += gridDim.x * blockDim.x) {
+            const float4 a = a_row[c];
+            d_row[c] = make_float4(bin_op(a.x, b), bin_op(a.y, b), bin_op(a.z, b), bin_op(a.w, b));
+        }
+    }
+}
+
+// 1D vector broadcast: src0 & dst contiguous [ne0, nrows], src1 contiguous [ne0, 1]
+template <float (*bin_op)(const float, const float)>
+static __global__ void k_bin_bcast_vec1d_f32_vec4(
+        const float4 * __restrict__ src0,
+        const float4 * __restrict__ src1,
+              float4 * __restrict__ dst,
+        const uint32_t ne0_4,
+        const uint32_t nrows) {
+    for (uint32_t c = blockIdx.x * blockDim.x + threadIdx.x; c < ne0_4; c += gridDim.x * blockDim.x) {
+        const float4 b = src1[c];
+        for (uint32_t row = blockIdx.y; row < nrows; row += gridDim.y) {
+            const float4 a = src0[(size_t) row * ne0_4 + c];
+            dst[(size_t) row * ne0_4 + c] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
+        }
+    }
+}
+
+// General strided-row contiguous-inner float4 broadcast (s00==1, s10==1, ne10==ne0, 16B-aligned strides)
+template <float (*bin_op)(const float, const float)>
+static __global__ void k_bin_bcast_strided_f32_vec4(
+        const float4 * __restrict__ src0,
+        const float4 * __restrict__ src1,
+              float4 * __restrict__ dst,
+        const uint32_t ne0_4, const uint32_t ne1, const uint32_t ne2, const uint32_t ne3,
+        const uint3 ne11, const uint3 ne12, const uint3 ne13,
+        const uint32_t s1,  const uint32_t s2,  const uint32_t s3,
+        const uint32_t s01, const uint32_t s02, const uint32_t s03,
+        const uint32_t s11, const uint32_t s12, const uint32_t s13) {
+    const uint32_t c0 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c0 >= ne0_4) {
+        return;
+    }
+    const uint32_t i1 = blockIdx.y;
+    const uint32_t i23 = blockIdx.z;
+    const uint32_t i2 = i23 % ne2;
+    const uint32_t i3 = i23 / ne2;
+    if (i1 >= ne1 || i3 >= ne3) {
+        return;
+    }
+    const uint32_t i11 = fastmodulo(i1, ne11);
+    const uint32_t i12 = fastmodulo(i2, ne12);
+    const uint32_t i13 = fastmodulo(i3, ne13);
+    const float4 * a_row = src0 + (size_t)i3*s03 + (size_t)i2*s02 + (size_t)i1*s01;
+    const float4 * b_row = src1 + (size_t)i13*s13 + (size_t)i12*s12 + (size_t)i11*s11;
+    float4       * d_row = dst  + (size_t)i3*s3  + (size_t)i2*s2  + (size_t)i1*s1;
+    for (uint32_t c = c0; c < ne0_4; c += gridDim.x * blockDim.x) {
+        const float4 a = a_row[c];
+        const float4 b = b_row[c];
+        d_row[c] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
+    }
+}
 #endif
 
 template <float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t, size_t... I>
@@ -356,7 +427,7 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * 
                                   const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
                                   cudaStream_t stream, std::index_sequence<I...>) {
 #if defined(GGML_USE_HIP)
-    if constexpr (sizeof...(I) == 0 &&
+    if constexpr (sizeof...(I) == 1 &&
                   std::is_same_v<src0_t, float> &&
                   std::is_same_v<src1_t, float> &&
                   std::is_same_v<dst_t,  float>) {
@@ -371,6 +442,65 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * 
                 const uint32_t num_blocks = std::min((n4 + bsz - 1u) / bsz, 256u);
                 k_bin_cont_f32_vec4<bin_op><<<num_blocks, bsz, 0, stream>>>(
                     (const float4 *) src0_dd, (const float4 *) src1_dd, (float4 *) dst_dd, n4);
+                return;
+            }
+        }
+        static const bool bcast_vec4 = []() {
+            const char * env = std::getenv("GGML_HIP_BINBCAST_VEC4");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        if (bcast_vec4 && src0_dd != nullptr && src1_dd != nullptr &&
+                (dst->ne[0] & 3) == 0 && dst->ne[0] > 0 &&
+                (((uintptr_t) src0_dd | (uintptr_t) dst_dd) & 15u) == 0u) {
+            const uint32_t ne0_4 = (uint32_t) (dst->ne[0] >> 2);
+            const int64_t nrows64 = dst->ne[1] * dst->ne[2] * dst->ne[3];
+            // Case A: contiguous row-scalar broadcast [ne0, ne1, ne2, ne3] op [1, ne1, ne2, ne3]
+            if (nrows64 > 0 && nrows64 <= std::numeric_limits<uint32_t>::max() &&
+                    ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+                    ggml_are_same_shape(src0, dst) &&
+                    src1->ne[0] == 1 && src1->ne[1] == dst->ne[1] && src1->ne[2] == dst->ne[2] && src1->ne[3] == dst->ne[3]) {
+                const uint32_t nrows = (uint32_t) nrows64;
+                const uint32_t bsz = (ne0_4 <= 64u) ? 64u : 256u;
+                const uint32_t gx = std::min((ne0_4 + bsz - 1u) / bsz, 16u);
+                const uint32_t gy = std::min(nrows, std::max(1u, 256u / gx));
+                k_bin_bcast_row_scalar_f32_vec4<bin_op><<<dim3(gx, gy, 1), bsz, 0, stream>>>(
+                    (const float4 *) src0_dd, (const float *) src1_dd, (float4 *) dst_dd, ne0_4, nrows);
+                return;
+            }
+            // Case B: contiguous 1D vector broadcast [ne0, nrows] op [ne0, 1, 1, 1]
+            if (nrows64 > 0 && nrows64 <= std::numeric_limits<uint32_t>::max() &&
+                    ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+                    ggml_are_same_shape(src0, dst) &&
+                    (((uintptr_t) src1_dd) & 15u) == 0u &&
+                    src1->ne[0] == dst->ne[0] && src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1) {
+                const uint32_t nrows = (uint32_t) nrows64;
+                const uint32_t bsz = (ne0_4 <= 64u) ? 64u : 256u;
+                const uint32_t gx = (ne0_4 + bsz - 1u) / bsz;
+                const uint32_t gy = std::min(nrows, std::max(1u, 256u / std::max(1u, gx)));
+                k_bin_bcast_vec1d_f32_vec4<bin_op><<<dim3(gx, gy, 1), bsz, 0, stream>>>(
+                    (const float4 *) src0_dd, (const float4 *) src1_dd, (float4 *) dst_dd, ne0_4, nrows);
+                return;
+            }
+            // Case C: strided-row contiguous-inner broadcast (ne10 == ne0, 16B-aligned strides)
+            if (src1->ne[0] == dst->ne[0] &&
+                    src0->nb[0] == 4 && src1->nb[0] == 4 && dst->nb[0] == 4 &&
+                    (((uintptr_t) src1_dd) & 15u) == 0u &&
+                    ((src0->nb[1] | src0->nb[2] | src0->nb[3] |
+                      src1->nb[1] | src1->nb[2] | src1->nb[3] |
+                      dst->nb[1]  | dst->nb[2]  | dst->nb[3]) & 15u) == 0u &&
+                    dst->ne[1] <= 65535 && dst->ne[2] * dst->ne[3] <= 65535 &&
+                    ggml_are_same_shape(src0, dst)) {
+                const uint32_t bsz = (ne0_4 <= 64u) ? 64u : 256u;
+                const uint32_t gx = (ne0_4 + bsz - 1u) / bsz;
+                k_bin_bcast_strided_f32_vec4<bin_op><<<dim3(gx, (uint32_t)dst->ne[1], (uint32_t)(dst->ne[2]*dst->ne[3])), bsz, 0, stream>>>(
+                    (const float4 *) src0_dd, (const float4 *) src1_dd, (float4 *) dst_dd,
+                    ne0_4, (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3],
+                    init_fastdiv_values((uint32_t)src1->ne[1]),
+                    init_fastdiv_values((uint32_t)src1->ne[2]),
+                    init_fastdiv_values((uint32_t)src1->ne[3]),
+                    (uint32_t)(dst->nb[1] / 16),  (uint32_t)(dst->nb[2] / 16),  (uint32_t)(dst->nb[3] / 16),
+                    (uint32_t)(src0->nb[1] / 16), (uint32_t)(src0->nb[2] / 16), (uint32_t)(src0->nb[3] / 16),
+                    (uint32_t)(src1->nb[1] / 16), (uint32_t)(src1->nb[2] / 16), (uint32_t)(src1->nb[3] / 16));
                 return;
             }
         }

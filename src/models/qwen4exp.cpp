@@ -728,7 +728,18 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    ggml_tensor * w_out = model.output;
+    {
+        static const int64_t draft_vocab = []() -> int64_t {
+            const char * env = std::getenv("LLAMA_MTP_DRAFT_VOCAB");
+            return env ? std::strtoll(env, nullptr, 10) : 98304;
+        }();
+        if (draft_vocab >= 8192 && draft_vocab < w_out->ne[1]) {
+            const int64_t n_rows = (draft_vocab / 64) * 64;
+            w_out = ggml_view_2d(ctx0, w_out, w_out->ne[0], n_rows, w_out->nb[1], 0);
+        }
+    }
+    cur = build_lora_mm(w_out, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

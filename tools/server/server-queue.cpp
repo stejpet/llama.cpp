@@ -5,8 +5,17 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <iterator>
 #include <thread>
+
+static bool server_lazy_yield_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("LLAMA_SERVER_LAZY_YIELD");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    return enabled;
+}
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define QUE_WRN(fmt, ...) LOG_WRN("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -44,6 +53,10 @@ int server_queue::post(server_task && task, bool front) {
     if (reset_timer) {
         time_last_task = ggml_time_ms();
     }
+    if (worker.yielding && !worker.busy) {
+        worker.busy = true;
+        worker.cv.notify_one();
+    }
     condition_tasks.notify_one();
     return task_id;
 }
@@ -69,6 +82,10 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
     }
     if (reset_timer) {
         time_last_task = ggml_time_ms();
+    }
+    if (worker.yielding && !worker.busy) {
+        worker.busy = true;
+        worker.cv.notify_one();
     }
     condition_tasks.notify_one();
     return 0;
@@ -105,6 +122,10 @@ void server_queue::pop_deferred_tasks(int id_slot) {
     queue_tasks_deferred.clear();
 
     time_last_task = ggml_time_ms();
+    if (worker.yielding && !worker.busy && !queue_tasks.empty()) {
+        worker.busy = true;
+        worker.cv.notify_one();
+    }
     condition_tasks.notify_one();
 }
 
@@ -133,6 +154,7 @@ void server_queue::release_inflight() {
 void server_queue::terminate() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     running = false;
+    worker.cv.notify_one();
     condition_tasks.notify_all();
 }
 
@@ -193,6 +215,9 @@ void server_queue::worker_loop() {
             if (!queue_tasks.empty()) {
                 continue; // a new task arrived in the meantime
             }
+            if (server_lazy_yield_enabled()) {
+                break; // release worker.busy immediately; post() wakes worker.cv if a task arrives while yielding
+            }
             condition_tasks.wait(lock, [&]{
                 return worker.stop || !running || !worker.yielding || !queue_tasks.empty();
             });
@@ -225,13 +250,19 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
 
     QUE_DBG("%s", "yielding to queue\n");
 
+    bool wake_worker = false;
     {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         GGML_ASSERT(!worker.busy && "yield_to_queue() cannot be nested");
-        worker.busy     = true;
         worker.yielding = true;
+        if (!server_lazy_yield_enabled() || !queue_tasks.empty()) {
+            worker.busy = true;
+            wake_worker = true;
+        }
     }
-    worker.cv.notify_one();
+    if (wake_worker) {
+        worker.cv.notify_one();
+    }
 
     // run the work on the current thread, so that all ggml compute stays on the same thread
     std::exception_ptr exception;
@@ -244,12 +275,14 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
     {
         std::unique_lock<std::mutex> lock(mutex_tasks);
 
-        // the yield is over, wait for the worker to finish its current task
+        // the yield is over, wait for the worker to finish its current task (if any)
         worker.yielding = false;
-        condition_tasks.notify_all();
-        condition_tasks.wait(lock, [&]{
-            return !worker.busy;
-        });
+        if (worker.busy) {
+            condition_tasks.notify_all();
+            condition_tasks.wait(lock, [&]{
+                return !worker.busy;
+            });
+        }
 
         // put the declined tasks back, keeping their order
         while (!queue_tasks_unhandled.empty()) {

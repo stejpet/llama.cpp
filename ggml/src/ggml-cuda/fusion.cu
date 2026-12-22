@@ -2887,6 +2887,100 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+#if defined(GGML_USE_HIP)
+    // Fused GDN build_norm_gated: RMS_NORM(x) -> MUL(w) -> [VIEW[, VIEW],] SIGMOID(gate) -> MUL(norm_w, sig_gate)
+    if (node->op == GGML_OP_RMS_NORM) {
+        static const bool norm_gated_fuse = []() {
+            const char * env = std::getenv("GGML_HIP_NORM_GATED_FUSE");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        if (norm_gated_fuse) {
+            for (int n_views = 0; n_views <= 2; ++n_views) {
+                const int sig_idx = i + 2 + n_views;
+                const int mul_idx = sig_idx + 1;
+                if (mul_idx >= cgraph->n_nodes) {
+                    break;
+                }
+                if (cgraph->nodes[i + 1]->op != GGML_OP_MUL) {
+                    break;
+                }
+                bool views_ok = true;
+                for (int v = 0; v < n_views; ++v) {
+                    if (cgraph->nodes[i + 2 + v]->op != GGML_OP_VIEW) {
+                        views_ok = false;
+                        break;
+                    }
+                }
+                if (!views_ok) {
+                    continue;
+                }
+                ggml_tensor * rms     = cgraph->nodes[i];
+                ggml_tensor * mul_w   = cgraph->nodes[i + 1];
+                ggml_tensor * sig     = cgraph->nodes[sig_idx];
+                ggml_tensor * mul_dst = cgraph->nodes[mul_idx];
+                if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul_dst->op != GGML_OP_MUL) {
+                    continue;
+                }
+                const ggml_tensor * x    = rms->src[0];
+                const ggml_tensor * w    = (mul_w->src[0] == rms) ? mul_w->src[1] : (mul_w->src[1] == rms ? mul_w->src[0] : nullptr);
+                const ggml_tensor * gate = sig->src[0];
+                if (!x || !w || !gate) {
+                    continue;
+                }
+                const bool mul_dst_ok = (mul_dst->src[0] == mul_w && mul_dst->src[1] == sig) ||
+                                        (mul_dst->src[1] == mul_w && mul_dst->src[0] == sig);
+                if (!mul_dst_ok) {
+                    continue;
+                }
+                if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || mul_dst->type != GGML_TYPE_F32) {
+                    continue;
+                }
+                if (x->ne[0] <= 0 || x->ne[0] > 128 || (x->ne[0] & 3) != 0) {
+                    continue;
+                }
+                if (!ggml_is_vector(w) || w->ne[0] != x->ne[0] || !ggml_is_contiguous(w)) {
+                    continue;
+                }
+                if (!ggml_are_same_shape(x, gate) || !ggml_are_same_shape(x, mul_dst)) {
+                    continue;
+                }
+                if (!ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(gate) || !ggml_is_contiguous(mul_dst)) {
+                    continue;
+                }
+                if (!ggml_cuda_is_aligned(x, 16) || !ggml_cuda_is_aligned(w, 16) ||
+                    !ggml_cuda_is_aligned(gate, 16) || (((uintptr_t) mul_dst->data & 15u) != 0u)) {
+                    continue;
+                }
+                const int n_ops = mul_idx - i + 1;
+                std::vector<enum ggml_op> pat;
+                pat.reserve(n_ops);
+                pat.push_back(GGML_OP_RMS_NORM);
+                pat.push_back(GGML_OP_MUL);
+                for (int v = 0; v < n_views; ++v) {
+                    pat.push_back(GGML_OP_VIEW);
+                }
+                pat.push_back(GGML_OP_UNARY);
+                pat.push_back(GGML_OP_MUL);
+                // Allow intervening VIEW nodes to be used externally (they are zero-op metadata views)
+                std::vector<int> out_ids;
+                for (int v = 0; v < n_views; ++v) {
+                    out_ids.push_back(i + 2 + v);
+                }
+                out_ids.push_back(mul_idx);
+                if (!ggml_can_fuse_subgraph(cgraph, i, n_ops, pat.data(), out_ids.data(), (int) out_ids.size())) {
+                    continue;
+                }
+                int out_arr[1] = { mul_idx };
+                if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ops, out_arr, 1, nullptr)) {
+                    continue;
+                }
+                ggml_cuda_op_rms_norm_mul_sigmoid_mul(*cuda_ctx, rms, mul_w, sig, mul_dst);
+                return n_ops - 1;
+            }
+        }
+    }
+#endif
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
@@ -3100,6 +3194,44 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     add_alloc_deps(i, hc_idx + 2);
                     i = hc_idx + 2;
                     continue;
+                }
+            }
+        }
+#endif
+
+#if defined(GGML_USE_HIP)
+        // Keep inputs of RMS_NORM -> MUL(w) -> [VIEW[, VIEW],] SIGMOID(gate) -> MUL alive until MUL so they cannot alias mul_dst!
+        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && i + 3 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL) {
+            for (int n_views = 0; n_views <= 2; ++n_views) {
+                const int sig_idx = i + 2 + n_views;
+                const int mul_idx = sig_idx + 1;
+                if (mul_idx >= cgraph->n_nodes) {
+                    break;
+                }
+                bool views_ok = true;
+                for (int v = 0; v < n_views; ++v) {
+                    if (cgraph->nodes[i + 2 + v]->op != GGML_OP_VIEW) {
+                        views_ok = false;
+                        break;
+                    }
+                }
+                if (!views_ok) {
+                    continue;
+                }
+                ggml_tensor * rms     = cgraph->nodes[i];
+                ggml_tensor * mul_w   = cgraph->nodes[i + 1];
+                ggml_tensor * sig     = cgraph->nodes[sig_idx];
+                ggml_tensor * mul_dst = cgraph->nodes[mul_idx];
+                if (sig->op == GGML_OP_UNARY && ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID &&
+                    mul_dst->op == GGML_OP_MUL &&
+                    ((mul_dst->src[0] == mul_w && mul_dst->src[1] == sig) ||
+                     (mul_dst->src[1] == mul_w && mul_dst->src[0] == sig)) &&
+                    (mul_w->src[0] == rms || mul_w->src[1] == rms) &&
+                    rms->src[0] && rms->src[0]->type == GGML_TYPE_F32 &&
+                    rms->src[0]->ne[0] <= 128 && (rms->src[0]->ne[0] & 3) == 0) {
+                    add_alloc_deps(i, mul_idx);
+                    i = mul_idx;
+                    break;
                 }
             }
         }

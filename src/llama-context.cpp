@@ -846,6 +846,7 @@ void llama_context::decode_graph_slots_clear() {
     if (active_sched) {
         ggml_backend_sched_synchronize(active_sched);
         active_sched = nullptr;
+        active_sched_busy = false;
     }
     for (auto & slot : decode_graph_slots) {
         if (slot.sched) {
@@ -993,13 +994,23 @@ llama_context * llama_context::sched_shared_parent() const {
 }
 
 void llama_context::sched_sync_family() {
+    static const bool sync_fast = []() {
+        const char * env = std::getenv("LLAMA_SYNC_FAST");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
     llama_context * root = sched_child ? ctx_parent : this;
     if (root != this && root->cur_sched()) {
-        ggml_backend_sched_synchronize(root->cur_sched());
+        if (!sync_fast || root->active_sched_busy || root->logits_topk_in_graph_pending || root->decode_pending_host_d2h) {
+            ggml_backend_sched_synchronize(root->cur_sched());
+            root->active_sched_busy = false;
+        }
     }
     for (llama_context * child : root->ctx_children) {
         if (child != this && child->cur_sched()) {
-            ggml_backend_sched_synchronize(child->cur_sched());
+            if (!sync_fast || child->active_sched_busy || child->logits_topk_in_graph_pending || child->decode_pending_host_d2h) {
+                ggml_backend_sched_synchronize(child->cur_sched());
+                child->active_sched_busy = false;
+            }
         }
     }
 }
@@ -1245,12 +1256,21 @@ void llama_context::synchronize() {
             h_nextn_written_coh_ready = coh_nextn_skip;
         }
         decode_pending_host_d2h = false;
+        active_sched_busy       = false;
     } else {
+        static const bool sync_fast = []() {
+            const char * env = std::getenv("LLAMA_SYNC_FAST");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        const bool need_sync = !sync_fast || active_sched_busy || decode_pending_host_d2h;
         logits_topk_in_graph_pending = false;
         decode_pending_host_d2h      = false;
         h_nextn_in_graph_dst         = nullptr;
         h_nextn_in_graph_bytes       = 0;
-        ggml_backend_sched_synchronize(cur_sched());
+        if (need_sync) {
+            ggml_backend_sched_synchronize(cur_sched());
+            active_sched_busy = false;
+        }
     }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
@@ -1411,9 +1431,22 @@ void llama_context::materialize_raw_logits() {
         return;
     }
     if (logits.data != nullptr && logits_lazy_tensor != nullptr && logits_lazy_backend != nullptr && logits_lazy_n_outputs > 0) {
-        const int64_t n_vocab = model.vocab.n_tokens();
-        ggml_backend_tensor_get(logits_lazy_tensor, logits.data, 0,
-                                (size_t) logits_lazy_n_outputs * n_vocab * sizeof(float));
+        // Ensure compute stream L2 writeback completes before SDMA D2H on cudaStreamPerThread
+        ggml_backend_synchronize(logits_lazy_backend);
+        const int64_t n_vocab   = model.vocab.n_tokens();
+        const int64_t n_vocab_t = logits_lazy_tensor->ne[0];
+        if (n_vocab_t == n_vocab) {
+            ggml_backend_tensor_get(logits_lazy_tensor, logits.data, 0,
+                                    (size_t) logits_lazy_n_outputs * n_vocab * sizeof(float));
+        } else {
+            std::vector<float> tmp((size_t) logits_lazy_n_outputs * n_vocab_t);
+            ggml_backend_tensor_get(logits_lazy_tensor, tmp.data(), 0, tmp.size() * sizeof(float));
+            for (int64_t r = 0; r < logits_lazy_n_outputs; ++r) {
+                float * dst_row = logits.data + (size_t) r * n_vocab;
+                std::memcpy(dst_row, tmp.data() + (size_t) r * n_vocab_t, (size_t) n_vocab_t * sizeof(float));
+                std::fill(dst_row + n_vocab_t, dst_row + n_vocab, -INFINITY);
+            }
+        }
     }
     logits_raw_valid = true;
 }
@@ -2287,7 +2320,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // Switching schedulers sharing the same galloc buffer pool requires prior work to finish first.
     if (active_sched != nullptr && active_sched != use_sched) {
-        ggml_backend_sched_synchronize(active_sched);
+        static const bool sync_fast = []() {
+            const char * env = std::getenv("LLAMA_SYNC_FAST");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        if (!sync_fast || active_sched_busy) {
+            ggml_backend_sched_synchronize(active_sched);
+            active_sched_busy = false;
+        }
     }
     active_sched = use_sched;
 
@@ -2369,7 +2409,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return !(env && env[0] == '0' && env[1] == '\0');
         }();
         auto * t_logits_pre = res->get_logits();
-        const int64_t n_vocab_pre = model.vocab.n_tokens();
+        const int64_t n_vocab_pre = t_logits_pre ? t_logits_pre->ne[0] : model.vocab.n_tokens();
         if (gpu_topk_enabled &&
             decode_allow_topk_in_graph &&
             (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER || gtype == LLM_GRAPH_TYPE_DECODER_MTP) &&
@@ -3057,7 +3097,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 if (n_outputs) {
                     GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                     GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                    const int64_t n_vocab_t = t_logits->ne[0];
+                    if (n_vocab_t == n_vocab) {
+                        ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                    } else {
+                        ggml_backend_synchronize(backend_res);
+                        std::vector<float> tmp((size_t) n_outputs * n_vocab_t);
+                        ggml_backend_tensor_get(t_logits, tmp.data(), 0, tmp.size() * sizeof(float));
+                        for (int64_t r = 0; r < n_outputs; ++r) {
+                            float * dst_row = logits_out + (size_t) r * n_vocab;
+                            std::memcpy(dst_row, tmp.data() + (size_t) r * n_vocab_t, (size_t) n_vocab_t * sizeof(float));
+                            std::fill(dst_row + n_vocab_t, dst_row + n_vocab, -INFINITY);
+                        }
+                    }
                 }
                 logits_topk_valid = false;
                 logits_raw_valid  = true;
@@ -3796,6 +3848,7 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    active_sched_busy = true;
     auto status = ggml_backend_sched_graph_compute_async(cur_sched(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);

@@ -66,8 +66,62 @@ static __global__ void flash_attn_mask_to_KV_max(
     KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
+#if defined(GGML_USE_HIP)
+template <int ncols1>
+__launch_bounds__(64, 4)
+static __global__ void flash_attn_mask_to_KV_max_wave64(
+        const half2 * __restrict__ mask_ptr,
+        int * __restrict__ KV_max_ptr,
+        const int ne30,
+        const int64_t s31,
+        const uint3 ne33,
+        const int64_t s33) {
+    const int ne31     = gridDim.x;
+    const int tid      = threadIdx.x; // 0..63, each lane reads 1 uint2 = 4 halfs -> 256 halfs = FATTN_KQ_STRIDE
+    const int sequence = blockIdx.y;
+    const int jt       = blockIdx.x;
+
+    const half2 * mask_h2 = mask_ptr + fastmodulo(sequence, ne33)*s33 + (int64_t)jt*ncols1*s31;
+    const uint2 * mask_u2 = reinterpret_cast<const uint2 *>(mask_h2);
+    const int64_t s31_u2  = s31 >> 1;
+
+    int KV_max_sj = (ne30 - 1) * FATTN_KQ_STRIDE;
+    for (; KV_max_sj >= 0; KV_max_sj -= FATTN_KQ_STRIDE) {
+        int all_inf = 1;
+        const int64_t col_u2 = (int64_t)(KV_max_sj >> 2) + tid;
+#pragma unroll 4
+        for (int j = 0; j < ncols1; ++j) {
+            const uint2 v = mask_u2[(int64_t)j * s31_u2 + col_u2];
+            all_inf &= (((v.x & 0x7FFF7FFFu) == 0x7C007C00u) & ((v.y & 0x7FFF7FFFu) == 0x7C007C00u));
+        }
+        if (!__all(all_inf)) {
+            break;
+        }
+    }
+
+    KV_max_sj += FATTN_KQ_STRIDE;
+    if (tid == 0) {
+        KV_max_ptr[sequence*ne31 + jt] = KV_max_sj;
+    }
+}
+#endif
+
 template <int ncols1>
 void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33) {
+#if defined(GGML_USE_HIP)
+    static const bool fast_mask = []() {
+        const char * env = std::getenv("GGML_HIP_FATTN_MASK_FAST");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    if constexpr (ncols1 <= 16)
+    if (fast_mask && FATTN_KQ_STRIDE == 256 &&
+        (((uintptr_t)mask & 7u) == 0u) && ((s31 & 1) == 0) && ((s33 & 1) == 0)) {
+        ggml_cuda_kernel_launch_params p64 = params;
+        p64.block_dims = dim3(64, 1, 1);
+        ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max_wave64<ncols1>, p64, mask, KV_max, iter_k, s31, ne33, s33);
+        return;
+    }
+#endif
     ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, params, mask, KV_max, iter_k, s31, ne33, s33);
 }
 

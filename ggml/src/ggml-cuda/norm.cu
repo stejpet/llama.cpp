@@ -576,6 +576,65 @@ static void group_norm_f32_cuda(
     }
 }
 
+#if defined(GGML_USE_HIP)
+// Fused GDN build_norm_gated: dst = (rms_norm(x, eps) * w) * sigmoid(gate), ncols <= 128 (n4 <= 32).
+// Eliminates 2 intermediate 8 MiB buffers + 300 launches per PP2K on all 30 GDN layers.
+static __global__ void rms_norm_mul_sigmoid_mul_f32_w32_multirow(
+        const float * __restrict__ x,
+        const float * __restrict__ w,
+        const float * __restrict__ gate,
+              float * __restrict__ dst,
+        const int     ncols,
+        const int     nrows,
+        const int     nchannels,
+        const int     nsamples,
+        const int64_t x_s1, const int64_t x_s2, const int64_t x_s3,
+        const int64_t g_s1, const int64_t g_s2, const int64_t g_s3,
+        const float   eps) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int tid = threadIdx.x; // 0..31
+    if (row >= nrows) {
+        return;
+    }
+    const int ncols4 = ncols >> 2;
+    const bool valid = tid < ncols4;
+    const float4 wv = valid ? reinterpret_cast<const float4 *>(w)[tid] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+            const float * xc   = x    + sample*x_s3 + channel*x_s2 + row*x_s1;
+            const float * gc   = gate + sample*g_s3 + channel*g_s2 + row*g_s1;
+            float       * dstc = dst  + ((sample*nchannels + channel)*nrows + row)*ncols;
+
+            float4 xs = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 gv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float  tmp = 0.0f;
+            if (valid) {
+                xs  = reinterpret_cast<const float4 *>(xc)[tid];
+                gv  = reinterpret_cast<const float4 *>(gc)[tid];
+                tmp = xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+            }
+            tmp = warp_reduce_sum<32>(tmp);
+#if defined(__gfx900__)
+            const float scale = __builtin_amdgcn_rsqf(tmp * __builtin_amdgcn_rcpf((float) ncols) + eps);
+            auto sig = [](float v) -> float { return __builtin_amdgcn_rcpf(1.0f + __expf(-v)); };
+#else
+            const float scale = rsqrtf(tmp / ncols + eps);
+            auto sig = [](float v) -> float { return 1.0f / (1.0f + expf(-v)); };
+#endif
+            if (valid) {
+                float4 r;
+                r.x = (scale * xs.x * wv.x) * sig(gv.x);
+                r.y = (scale * xs.y * wv.y) * sig(gv.y);
+                r.z = (scale * xs.z * wv.z) * sig(gv.z);
+                r.w = (scale * xs.w * wv.w) * sig(gv.w);
+                reinterpret_cast<float4 *>(dstc)[tid] = r;
+            }
+        }
+    }
+}
+#endif
+
 #define RMS_NORM_LAUNCH(BLOCK_SIZE, VPT, VEC) \
     do { \
         const dim3 block_dims(BLOCK_SIZE, 1, 1); \
@@ -1188,4 +1247,36 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t s03 = nb03 / ts0;
 
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
+}
+
+void ggml_cuda_op_rms_norm_mul_sigmoid_mul(ggml_backend_cuda_context & ctx,
+                                           ggml_tensor *               rms_norm,
+                                           ggml_tensor *               mul_w,
+                                           ggml_tensor *               sig_gate,
+                                           ggml_tensor *               mul_dst) {
+#if defined(GGML_USE_HIP)
+    const ggml_tensor * x    = rms_norm->src[0];
+    const ggml_tensor * w    = (mul_w->src[0] == rms_norm) ? mul_w->src[1] : mul_w->src[0];
+    const ggml_tensor * gate = sig_gate->src[0];
+    const int64_t ncols     = x->ne[0];
+    const int64_t nrows     = x->ne[1];
+    const int64_t nchannels = x->ne[2];
+    const int64_t nsamples  = x->ne[3];
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+
+    const int rpb = (nrows >= 4) ? 4 : ((nrows >= 2) ? 2 : 1);
+    const dim3 gdims((nrows + rpb - 1) / rpb, MIN(nchannels, (int64_t) UINT16_MAX), MIN(nsamples, (int64_t) UINT16_MAX));
+    const dim3 bdims(32, rpb, 1);
+    rms_norm_mul_sigmoid_mul_f32_w32_multirow<<<gdims, bdims, 0, ctx.stream()>>>(
+        (const float *) x->data, (const float *) w->data, (const float *) gate->data, (float *) mul_dst->data,
+        (int) ncols, (int) nrows, (int) nchannels, (int) nsamples,
+        (int64_t)(x->nb[1] / sizeof(float)), (int64_t)(x->nb[2] / sizeof(float)), (int64_t)(x->nb[3] / sizeof(float)),
+        (int64_t)(gate->nb[1] / sizeof(float)), (int64_t)(gate->nb[2] / sizeof(float)), (int64_t)(gate->nb[3] / sizeof(float)),
+        eps);
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(rms_norm); GGML_UNUSED(mul_w); GGML_UNUSED(sig_gate); GGML_UNUSED(mul_dst);
+    GGML_ABORT("unreachable");
+#endif
 }

@@ -522,6 +522,7 @@ private:
     std::array<decode_graph_slot, N_DECODE_GRAPH_SLOTS> decode_graph_slots;
     uint64_t decode_graph_slot_clock = 0;
     ggml_backend_sched_t active_sched = nullptr;
+    bool                 active_sched_busy = false;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
