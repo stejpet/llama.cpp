@@ -578,7 +578,7 @@ static void group_norm_f32_cuda(
 
 #if defined(GGML_USE_HIP)
 // Fused GDN build_norm_gated: dst = (rms_norm(x, eps) * w) * sigmoid(gate), ncols <= 128 (n4 <= 32).
-// Eliminates 2 intermediate 8 MiB buffers + 300 launches per PP2K on all 30 GDN layers.
+// Exact monomorphic 28-VGPR kernel for prefill / non-Q8_1 path (zero codegen overhead vs Exp #69).
 static __global__ void rms_norm_mul_sigmoid_mul_f32_w32_multirow(
         const float * __restrict__ x,
         const float * __restrict__ w,
@@ -629,6 +629,92 @@ static __global__ void rms_norm_mul_sigmoid_mul_f32_w32_multirow(
                 r.z = (scale * xs.z * wv.z) * sig(gv.z);
                 r.w = (scale * xs.w * wv.w) * sig(gv.w);
                 reinterpret_cast<float4 *>(dstc)[tid] = r;
+            }
+        }
+    }
+}
+
+// Decode inline-Q8_1 variant: also emits packed block_q8_1 rows directly from registers via 8-lane sub-warps,
+// eliminating 30 standalone quantize_q8_1 launches per decode step across all modes (No-MTP, MTP1, Adapt2, -np 2).
+static __global__ void rms_norm_mul_sigmoid_mul_q8_1_f32_w32_multirow(
+        const float * __restrict__ x,
+        const float * __restrict__ w,
+        const float * __restrict__ gate,
+              float * __restrict__ dst,
+        block_q8_1  * __restrict__ q8_dst,
+        const int     ncols,
+        const int     nrows,
+        const int     nchannels,
+        const int     nsamples,
+        const int64_t x_s1, const int64_t x_s2, const int64_t x_s3,
+        const int64_t g_s1, const int64_t g_s2, const int64_t g_s3,
+        const float   eps) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int tid = threadIdx.x; // 0..31
+    if (row >= nrows) {
+        return;
+    }
+    const int ncols4 = ncols >> 2;
+    const bool valid = tid < ncols4;
+    const float4 wv = valid ? reinterpret_cast<const float4 *>(w)[tid] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+            const int flat_row = (sample * nchannels + channel) * nrows + row;
+            const float * xc   = x    + sample*x_s3 + channel*x_s2 + row*x_s1;
+            const float * gc   = gate + sample*g_s3 + channel*g_s2 + row*g_s1;
+            float       * dstc = dst  + (int64_t) flat_row * ncols;
+
+            float4 xs = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 gv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float  tmp = 0.0f;
+            if (valid) {
+                xs  = reinterpret_cast<const float4 *>(xc)[tid];
+                gv  = reinterpret_cast<const float4 *>(gc)[tid];
+                tmp = xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+            }
+            tmp = warp_reduce_sum<32>(tmp);
+#if defined(__gfx900__)
+            const float scale = __builtin_amdgcn_rsqf(tmp * __builtin_amdgcn_rcpf((float) ncols) + eps);
+            auto sig = [](float v) -> float { return __builtin_amdgcn_rcpf(1.0f + __expf(-v)); };
+#else
+            const float scale = rsqrtf(tmp / ncols + eps);
+            auto sig = [](float v) -> float { return 1.0f / (1.0f + expf(-v)); };
+#endif
+            float4 r = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (valid) {
+                r.x = (scale * xs.x * wv.x) * sig(gv.x);
+                r.y = (scale * xs.y * wv.y) * sig(gv.y);
+                r.z = (scale * xs.z * wv.z) * sig(gv.z);
+                r.w = (scale * xs.w * wv.w) * sig(gv.w);
+                reinterpret_cast<float4 *>(dstc)[tid] = r;
+            }
+            // ncols % QK8_1 == 0 => ncols4 % 8 == 0, so each aligned 8-lane group agrees on valid.
+            float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+            amax = warp_reduce_max<8>(amax);
+#if defined(__gfx900__)
+            const float d     = amax * (1.0f / 127.0f);
+            const float inv_d = amax == 0.0f ? 0.0f : 127.0f * __builtin_amdgcn_rcpf(amax);
+            const int8_t q0   = (int8_t) rintf(r.x * inv_d);
+            const int8_t q1   = (int8_t) rintf(r.y * inv_d);
+            const int8_t q2   = (int8_t) rintf(r.z * inv_d);
+            const int8_t q3   = (int8_t) rintf(r.w * inv_d);
+#else
+            const float d   = amax / 127.0f;
+            const int8_t q0 = amax == 0.0f ? 0 : roundf(r.x / d);
+            const int8_t q1 = amax == 0.0f ? 0 : roundf(r.y / d);
+            const int8_t q2 = amax == 0.0f ? 0 : roundf(r.z / d);
+            const int8_t q3 = amax == 0.0f ? 0 : roundf(r.w / d);
+#endif
+            const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
+            if (valid) {
+                block_q8_1 * b = q8_dst + (int64_t) flat_row * (ncols >> 5) + (tid >> 3);
+                char4 qv;
+                qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+                ((char4 *) b->qs)[tid & 7] = qv;
+                if ((tid & 7) == 0) {
+                    b->ds = make_half2(d, d * sum);
+                }
             }
         }
     }
@@ -1265,16 +1351,42 @@ void ggml_cuda_op_rms_norm_mul_sigmoid_mul(ggml_backend_cuda_context & ctx,
     float eps = 0.0f;
     memcpy(&eps, rms_norm->op_params, sizeof(float));
 
+    static const bool q8_fuse = []() {
+        const char * env = std::getenv("GGML_HIP_NORM_GATED_Q8");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+
     const int rpb = (nrows >= 4) ? 4 : ((nrows >= 2) ? 2 : 1);
     const dim3 gdims((nrows + rpb - 1) / rpb, MIN(nchannels, (int64_t) UINT16_MAX), MIN(nsamples, (int64_t) UINT16_MAX));
     const dim3 bdims(32, rpb, 1);
-    rms_norm_mul_sigmoid_mul_f32_w32_multirow<<<gdims, bdims, 0, ctx.stream()>>>(
-        (const float *) x->data, (const float *) w->data, (const float *) gate->data, (float *) mul_dst->data,
-        (int) ncols, (int) nrows, (int) nchannels, (int) nsamples,
-        (int64_t)(x->nb[1] / sizeof(float)), (int64_t)(x->nb[2] / sizeof(float)), (int64_t)(x->nb[3] / sizeof(float)),
-        (int64_t)(gate->nb[1] / sizeof(float)), (int64_t)(gate->nb[2] / sizeof(float)), (int64_t)(gate->nb[3] / sizeof(float)),
-        eps);
-    CUDA_CHECK(cudaGetLastError());
+
+    ggml_tensor * scratch = q8_fuse ? ggml_cuda_convert_scratch(mul_dst) : nullptr;
+    const int64_t k = ggml_nelements(mul_dst);
+    const int64_t nrows_mul = ggml_nrows(mul_dst);
+    const bool do_q8 = scratch != nullptr && ctx.curr_stream_no == 0 && ggml_is_contiguous(mul_dst) &&
+                       (ncols % QK8_1) == 0 && ((nrows * ncols) % MATRIX_ROW_PADDING) == 0 &&
+                       (k % MATRIX_ROW_PADDING) == 0 &&
+                       (k / QK8_1) * (int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch);
+
+    if (do_q8) {
+        rms_norm_mul_sigmoid_mul_q8_1_f32_w32_multirow<<<gdims, bdims, 0, ctx.stream()>>>(
+            (const float *) x->data, (const float *) w->data, (const float *) gate->data, (float *) mul_dst->data,
+            (block_q8_1 *) scratch->data,
+            (int) ncols, (int) nrows, (int) nchannels, (int) nsamples,
+            (int64_t)(x->nb[1] / sizeof(float)), (int64_t)(x->nb[2] / sizeof(float)), (int64_t)(x->nb[3] / sizeof(float)),
+            (int64_t)(gate->nb[1] / sizeof(float)), (int64_t)(gate->nb[2] / sizeof(float)), (int64_t)(gate->nb[3] / sizeof(float)),
+            eps);
+        CUDA_CHECK(cudaGetLastError());
+        ctx.convert_scratch_set(scratch, nrows_mul, GGML_TYPE_Q8_1);
+    } else {
+        rms_norm_mul_sigmoid_mul_f32_w32_multirow<<<gdims, bdims, 0, ctx.stream()>>>(
+            (const float *) x->data, (const float *) w->data, (const float *) gate->data, (float *) mul_dst->data,
+            (int) ncols, (int) nrows, (int) nchannels, (int) nsamples,
+            (int64_t)(x->nb[1] / sizeof(float)), (int64_t)(x->nb[2] / sizeof(float)), (int64_t)(x->nb[3] / sizeof(float)),
+            (int64_t)(gate->nb[1] / sizeof(float)), (int64_t)(gate->nb[2] / sizeof(float)), (int64_t)(gate->nb[3] / sizeof(float)),
+            eps);
+        CUDA_CHECK(cudaGetLastError());
+    }
 #else
     GGML_UNUSED(ctx); GGML_UNUSED(rms_norm); GGML_UNUSED(mul_w); GGML_UNUSED(sig_gate); GGML_UNUSED(mul_dst);
     GGML_ABORT("unreachable");

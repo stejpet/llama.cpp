@@ -730,10 +730,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     ggml_tensor * w_out = model.output;
     {
-        static const int64_t draft_vocab = []() -> int64_t {
-            const char * env = std::getenv("LLAMA_MTP_DRAFT_VOCAB");
-            return env ? std::strtoll(env, nullptr, 10) : 98304;
-        }();
+        const int64_t draft_vocab = llama_mtp_draft_vocab_limit();
         if (draft_vocab >= 8192 && draft_vocab < w_out->ne[1]) {
             const int64_t n_rows = (draft_vocab / 64) * 64;
             w_out = ggml_view_2d(ctx0, w_out, w_out->ne[0], n_rows, w_out->nb[1], 0);

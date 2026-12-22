@@ -15,6 +15,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -2236,6 +2237,60 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+static std::atomic<bool> g_mtp_draft_vocab_auto_disabled { false };
+static std::atomic<int>  g_mtp_draft_vocab_oor_count     { 0 };
+
+int64_t llama_mtp_draft_vocab_limit() {
+    static const int64_t configured = []() -> int64_t {
+        const char * env = std::getenv("LLAMA_MTP_DRAFT_VOCAB");
+        return env ? std::strtoll(env, nullptr, 10) : 98304;
+    }();
+    if (configured <= 0 || g_mtp_draft_vocab_auto_disabled.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    return configured;
+}
+
+static bool llama_mtp_draft_vocab_auto_check(const llama_vocab & vocab, const llama_token * tokens, int32_t n_tokens) {
+    if (tokens == nullptr || n_tokens <= 0) {
+        return false;
+    }
+    const int32_t n_vocab_full = vocab.n_tokens();
+    const int64_t limit = llama_mtp_draft_vocab_limit();
+    if (limit < 8192 || limit >= n_vocab_full) {
+        return false;
+    }
+    static const bool strict = []() {
+        const char * env = std::getenv("LLAMA_MTP_DRAFT_VOCAB_STRICT");
+        return env && env[0] == '1' && env[1] == '\0';
+    }();
+    if (strict) {
+        return false;
+    }
+    const int64_t n_rows = (limit / 64) * 64;
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const llama_token tok = tokens[i];
+        if ((int64_t) tok >= n_rows) {
+            const auto attr = vocab.token_get_attr(tok);
+            if ((attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNUSED)) != 0 ||
+                    vocab.is_eog(tok)) {
+                continue;
+            }
+            const int oor = g_mtp_draft_vocab_oor_count.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (oor >= 4) {
+                bool expected = false;
+                if (g_mtp_draft_vocab_auto_disabled.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
+                    LLAMA_LOG_WARN("MTP draft vocab slice (K=%" PRId64 ") auto-disabled after %d out-of-range tokens (latest %d >= %" PRId64
+                                  "); switching to full vocab (%d) for CJK/rare-token coverage\n",
+                                  limit, oor, (int) tok, n_rows, (int) n_vocab_full);
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers);
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -2243,6 +2298,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+
+    if (gtype == LLM_GRAPH_TYPE_DECODER_MTP && ubatch.token != nullptr) {
+        if (llama_mtp_draft_vocab_auto_check(model.vocab, ubatch.token, ubatch.n_tokens)) {
+            decode_graph_slots_clear();
+            if (auto * prev = get_gf_res_prev()) {
+                prev->reset();
+            }
+        }
     }
 
     static const bool decode_cache_enabled = []() {

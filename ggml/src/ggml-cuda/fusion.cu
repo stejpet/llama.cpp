@@ -3439,7 +3439,23 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
             mul->extra = nullptr;
             const int64_t ne0 = mul->ne[0];
             if (enabled && mul->type == GGML_TYPE_F32 && ne0 % QK8_1 == 0 && ne0 <= 4*4096) {
-                producers[mul] = { i, i + 1, -1, 1 };
+                int start_idx = i;
+#if defined(GGML_USE_HIP)
+                if (ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID) {
+                    const ggml_tensor * other = (mul->src[0] == node) ? mul->src[1] : mul->src[0];
+                    for (int n_views = 0; n_views <= 2; ++n_views) {
+                        const int rms_idx = i - 2 - n_views;
+                        if (rms_idx >= 0 &&
+                                cgraph->nodes[rms_idx]->op == GGML_OP_RMS_NORM &&
+                                cgraph->nodes[rms_idx + 1] == other &&
+                                other->op == GGML_OP_MUL) {
+                            start_idx = rms_idx;
+                            break;
+                        }
+                    }
+                }
+#endif
+                producers[mul] = { start_idx, i + 1, -1, 1 };
             }
             continue;
         }

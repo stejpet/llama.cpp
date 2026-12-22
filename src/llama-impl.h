@@ -107,3 +107,8 @@ std::string llama_format_tensor_shape(const struct ggml_tensor * t);
 
 // arrays are rendered only until the result is longer than max_len
 std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i, size_t max_len = SIZE_MAX);
+
+// Zero-copy FR-Spec MTP draft vocab slice limit (env LLAMA_MTP_DRAFT_VOCAB, default 98304, 0 disables).
+// Automatically falls back to full vocab (returns 0) if any CJK/rare token >= K is encountered unless
+// LLAMA_MTP_DRAFT_VOCAB_STRICT=1 is set.
+int64_t llama_mtp_draft_vocab_limit();
