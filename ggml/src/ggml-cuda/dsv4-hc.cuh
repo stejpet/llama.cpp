@@ -14,3 +14,7 @@ void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_te
 bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor * hc_post,
         const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out,
         ggml_tensor * rms_norm, ggml_tensor * mul_dst);
+// prefill-only fused MUL_MAT(w_up Q8_0, lo F32) -> DSV4_HC_PRE_GATED(xn, gate), skipping 16 MiB gate write/read
+bool ggml_cuda_op_dsv4_hc_pre_gated_gemm_q8_0(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_up, const ggml_tensor * lo,
+        const ggml_tensor * xn_3d, ggml_tensor * pre_dst);

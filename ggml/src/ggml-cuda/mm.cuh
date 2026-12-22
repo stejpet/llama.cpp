@@ -65,3 +65,7 @@ bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
 
 // prec_requested: the src1 precision requested by the fused MUL_MATs.
 bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);
+
+#if defined(GGML_USE_HIP)
+bool ggml_cuda_mul_mat_q8_0_f32_vega_scaled(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, float scale);
+#endif

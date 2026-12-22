@@ -4,6 +4,7 @@
 #include "dsv4-hc.cuh"
 #include "common-reduce.cuh"
 #include "quantize-types.cuh"
+#include "gemm-q8-vega.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -1023,4 +1024,68 @@ bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul(
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
+}
+
+bool ggml_cuda_op_dsv4_hc_pre_gated_gemm_q8_0(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_up,
+        const ggml_tensor * lo,
+        const ggml_tensor * xn_3d,
+        ggml_tensor * pre_dst) {
+#if defined(GGML_USE_HIP)
+    static const bool enabled = []() {
+        const char * e = getenv("GGML_HIP_HC_PRE_GEMM_FUSE");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    if (!enabled) {
+        return false;
+    }
+    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_VEGA) {
+        return false;
+    }
+    if (w_up->type != GGML_TYPE_Q8_0 || lo->type != GGML_TYPE_F32 ||
+            xn_3d->type != GGML_TYPE_F32 || pre_dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(w_up) || lo->nb[0] != sizeof(float) || (lo->nb[1] & 15) != 0 ||
+            xn_3d->nb[0] != sizeof(float) || (xn_3d->nb[1] & 15) != 0 || (xn_3d->nb[2] & 15) != 0 ||
+            pre_dst->nb[0] != sizeof(float) || (pre_dst->nb[1] & 15) != 0) {
+        return false;
+    }
+    if ((((uintptr_t) lo->data) & 15) != 0 || (((uintptr_t) xn_3d->data) & 15) != 0 ||
+            (((uintptr_t) pre_dst->data) & 15) != 0) {
+        return false;
+    }
+    const int64_t K      = w_up->ne[0];
+    const int64_t M_full = w_up->ne[1];
+    const int64_t M_out  = xn_3d->ne[0];
+    const int64_t hc     = xn_3d->ne[1];
+    const int64_t N      = xn_3d->ne[2];
+    if (hc != 4 || N <= 8 || (K % 32) != 0 || K < 32 || (M_out % 4) != 0 || M_full != 4 * M_out ||
+            lo->ne[0] != K || lo->ne[1] != N || lo->ne[2] != 1 || lo->ne[3] != 1 ||
+            w_up->ne[2] != 1 || w_up->ne[3] != 1 ||
+            pre_dst->ne[0] != M_out || pre_dst->ne[1] != N || pre_dst->ne[2] != 1 || pre_dst->ne[3] != 1) {
+        return false;
+    }
+    const float scale = ggml_get_op_params_f32(pre_dst, 0);
+    const bool  gated = ggml_get_op_params_i32(pre_dst, 1) != 0;
+    if (!gated) {
+        return false;
+    }
+
+    const int sb1 = (int) (lo->nb[1] / sizeof(float));
+    const int sx1 = (int) (xn_3d->nb[1] / sizeof(float));
+    const int sx2 = (int) (xn_3d->nb[2] / sizeof(float));
+    const int sd1 = (int) (pre_dst->nb[1] / sizeof(float));
+
+    const dim3 grid((M_out + 63) / 64, (N + 63) / 64, 1);
+    gemm_q8_0_f32_hc_pre_gated_64x64_vega<<<grid, 256, 0, ctx.stream()>>>(
+        w_up->data, (const float *) lo->data, (const float *) xn_3d->data, (float *) pre_dst->data,
+        (int) M_out, (int) N, (int) K, sb1, sx1, sx2, sd1, scale);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, w_up, lo, xn_3d, pre_dst);
+    return false;
+#endif
 }

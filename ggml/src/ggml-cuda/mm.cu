@@ -209,8 +209,8 @@ static __global__ void gemm_f16_tn_64x64x32_splitk(
     }
 }
 
-template <int SPLIT_K, typename dst_t>
-static __global__ void reduce_splitk_out(const float * __restrict__ C_partial, dst_t * __restrict__ C, const int64_t MN) {
+template <int SPLIT_K, typename dst_t, bool APPLY_SCALE = false>
+static __global__ void reduce_splitk_out(const float * __restrict__ C_partial, dst_t * __restrict__ C, const int64_t MN, const float scale = 1.0f) {
     const int64_t idx = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (idx + 3 < MN) {
         float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -221,6 +221,12 @@ static __global__ void reduce_splitk_out(const float * __restrict__ C_partial, d
             sum.y += v.y;
             sum.z += v.z;
             sum.w += v.w;
+        }
+        if constexpr (APPLY_SCALE) {
+            sum.x *= scale;
+            sum.y *= scale;
+            sum.z *= scale;
+            sum.w *= scale;
         }
         if constexpr (std::is_same_v<dst_t, float>) {
             *reinterpret_cast<float4 *>(C + idx) = sum;
@@ -236,6 +242,9 @@ static __global__ void reduce_splitk_out(const float * __restrict__ C_partial, d
 #pragma unroll
             for (int s = 0; s < SPLIT_K; ++s) {
                 sum += C_partial[(size_t) s * MN + i];
+            }
+            if constexpr (APPLY_SCALE) {
+                sum *= scale;
             }
             if constexpr (std::is_same_v<dst_t, float>) {
                 C[i] = sum;
@@ -313,6 +322,36 @@ static bool ggml_cuda_mul_mat_q8_0_f32_vega(
     return true;
 }
 
+
+
+bool ggml_cuda_mul_mat_q8_0_f32_vega_scaled(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, float scale) {
+    static const bool enabled = []() {
+        const char * v = getenv("GGML_HIP_Q8_GEMM");
+        if (v && v[0] == '0' && v[1] == '\0') return false;
+        const char * v2 = getenv("GGML_HIP_Q8_GEMM_SCALE_FUSE");
+        return !(v2 && v2[0] == '0' && v2[1] == '\0');
+    }();
+    if (!enabled) return false;
+    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_VEGA) return false;
+    if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    const int64_t K = src0->ne[0], M = src0->ne[1], N = src1->ne[1];
+    if (K < 4096 || (K & 31) != 0 || M <= 0 || M > 512 || N <= 16) return false;
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
+    if ((((uintptr_t) src1->data) & 15) != 0) return false;
+
+    cudaStream_t stream = ctx.stream();
+    const int64_t MN = M * N;
+    const int64_t red_blocks = ((MN + 3) / 4 + 255) / 256;
+    constexpr int SK = 16;
+    ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+    const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
+    gemm_q8_0_f32_tn_64x64x32_vega<SK><<<grid, 256, 0, stream>>>(
+        src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+    reduce_splitk_out<SK, float, true><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN, scale);
+    return true;
+}
 
 static bool ggml_cuda_mul_mat_bf16_f32_vega(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {

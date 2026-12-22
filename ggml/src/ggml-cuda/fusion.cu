@@ -2256,6 +2256,70 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 #endif
 
 #if defined(GGML_USE_HIP)
+    // Prefill-only fused MUL_MAT(w_up Q8_0, lo F32) -> [RESHAPE/VIEW...] -> DSV4_HC_PRE_GATED(xn_3d, gate_3d)
+    // Deletes the dead 16 MiB gate F32 HBM2 write + re-read (-12.6 GB per PP2K, 0 B extra VRAM!).
+    if (node->op == GGML_OP_MUL_MAT && !scaled_mm &&
+            node->type == GGML_TYPE_F32 && node->ne[1] > 8 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            node->src[0]->type == GGML_TYPE_Q8_0 && node->src[1]->type == GGML_TYPE_F32) {
+        int j = i + 1;
+        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            ++j;
+        }
+        if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_DSV4_HC_PRE &&
+                (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            ggml_tensor * pre    = cgraph->nodes[j];
+            ggml_tensor * xn_3d  = pre->src[0];
+            ggml_tensor * g_3d   = pre->src[1];
+            const bool g_is_node = (g_3d == node) ||
+                                   (g_3d->view_src == node && g_3d->view_offs == 0 && ggml_is_contiguous(g_3d));
+            if (g_is_node && ggml_get_op_params_i32(pre, 1) != 0 &&
+                    xn_3d->ne[1] == 4 && xn_3d->ne[0] * 4 == node->ne[0] && xn_3d->ne[2] == node->ne[1] &&
+                    ggml_node_has_n_uses(cgraph, i, 1)) {
+                // Ensure g_3d is single-use (not OUTPUT) and no other skipped view/noop depends on `node` or `g_3d`
+                bool ok = true;
+                for (int k = i + 1; k < j; ++k) {
+                    const ggml_tensor * nk = cgraph->nodes[k];
+                    if (nk == g_3d) {
+                        if (ggml_node_get_use_count(cgraph, k) != 1 || (nk->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                            ok = false;
+                            break;
+                        }
+                    } else if (nk->view_src == node || nk->view_src == g_3d ||
+                               nk->src[0] == node || nk->src[0] == g_3d) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok &&
+                        !ggml_cuda_tensors_overlap(pre, node->src[0]) &&
+                        !ggml_cuda_tensors_overlap(pre, node->src[1]) &&
+                        !ggml_cuda_tensors_overlap(pre, xn_3d) &&
+                        ggml_cuda_op_dsv4_hc_pre_gated_gemm_q8_0(*cuda_ctx, node->src[0], node->src[1], xn_3d, pre)) {
+                    return j - i;
+                }
+            }
+        }
+    }
+
+    // Prefill-only fused MUL_MAT(Q8_0, F32, M <= 512, K >= 4096, N > 16) -> SCALE(s)
+    // Fuses scale directly into reduce_splitk_out (-395 scale_f32 launches/PP2K, bit-exact at SK=16).
+    if (node->op == GGML_OP_MUL_MAT && !scaled_mm && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
+            node->src[0]->type == GGML_TYPE_Q8_0 && node->src[1]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+            node->src[0]->ne[0] >= 4096 && node->src[0]->ne[1] <= 512 &&
+            node->ne[1] > 16 && node->ne[2] == 1 && node->ne[3] == 1) {
+        ggml_tensor * scale_node = cgraph->nodes[i + 1];
+        const float scale_bias = ggml_get_op_params_f32(scale_node, 1);
+        if (scale_node->src[0] == node && scale_node->type == GGML_TYPE_F32 && scale_bias == 0.0f &&
+                ggml_node_has_n_uses(cgraph, i, 1) &&
+                !ggml_cuda_tensors_overlap(scale_node, node->src[0]) &&
+                !ggml_cuda_tensors_overlap(scale_node, node->src[1])) {
+            const float scale_val = ggml_get_op_params_f32(scale_node, 0);
+            if (ggml_cuda_mul_mat_q8_0_f32_vega_scaled(*cuda_ctx, node->src[0], node->src[1], scale_node, scale_val)) {
+                return 1;
+            }
+        }
+    }
+
     if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
             node->src[0]->type == GGML_TYPE_Q8_0 && node->type == GGML_TYPE_F32 &&
             (node->src[1]->type == GGML_TYPE_F32 || node->src[1]->type == GGML_TYPE_BF16) &&
@@ -3166,6 +3230,33 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
 
 #if defined(GGML_USE_HIP)
+        // Keep lo (512 KiB) alive until DSV4_HC_PRE so mixed cannot alias lo while gate (16 MiB, dead) can be reused!
+        static const bool hc_pre_gemm_dep_en = []() {
+            const char * e = getenv("GGML_HIP_HC_PRE_GEMM_FUSE");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        if (hc_pre_gemm_dep_en &&
+                cgraph->nodes[i]->op == GGML_OP_MUL_MAT &&
+                cgraph->nodes[i]->type == GGML_TYPE_F32 &&
+                cgraph->nodes[i]->ne[1] > 8 &&
+                cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 &&
+                cgraph->nodes[i]->src[1]->type == GGML_TYPE_F32) {
+            int j = i + 1;
+            while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                ++j;
+            }
+            if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_DSV4_HC_PRE &&
+                    ggml_get_op_params_i32(cgraph->nodes[j], 1) != 0) {
+                ggml_tensor * pre  = cgraph->nodes[j];
+                ggml_tensor * g_3d = pre->src[1];
+                if ((g_3d == cgraph->nodes[i]) || (g_3d->view_src == cgraph->nodes[i] && g_3d->view_offs == 0)) {
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], pre);
+                    i = j;
+                    continue;
+                }
+            }
+        }
+
         // Keep inputs of [SCALE ->] [SIGMOID -> SCALE ->] DSV4_HC_POST -> RMS_NORM -> MUL alive until MUL so they cannot alias mul_dst!
         {
             int hc_idx = -1;

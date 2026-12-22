@@ -480,4 +480,189 @@ static __global__ void gemm_q8_0_f32_tn_64x64x32_vega(
 #endif
 }
 
+
+// 4. Prefill-only fused MUL_MAT(w_up [K, 4*M_out] Q8_0, lo [K, N] F32) -> DSV4_HC_PRE_GATED(xn_3d, gate_3d)
+// Deletes the dead 16 MiB gate F32 HBM2 write+read per sublayer (-12.6 GB/PP2K, 0 B spill, bit-exact).
+__launch_bounds__(256, 2)
+static __global__ void gemm_q8_0_f32_hc_pre_gated_64x64_vega(
+        const void * __restrict__ A_void,
+        const float * __restrict__ B,
+        const float * __restrict__ xn,
+        float * __restrict__ dst,
+        const int M_out, const int N, const int K,
+        const int sb1,
+        const int sx1, const int sx2,
+        const int sd1,
+        const float scale) {
+#if defined(__gfx900__)
+    int bx, by;
+    q8g_swizzle_tile(bx, by, gridDim.x, gridDim.y);
+    const int tid  = threadIdx.x;
+    const int tx   = tid & 15;
+    const int ty   = tid >> 4;
+    const int n_kb = K >> 5;
+
+    __shared__ half2 As[2][16][68];
+    __shared__ half2 Bs[2][16][68];
+
+    const int lr   = tid >> 2; // 0..63
+    const int lane = tid & 3;
+    const int lc   = lane * 4;
+    const int gm_local = bx * 64 + lr;
+    const int gn       = by * 64 + lr;
+    const size_t row_bytes = (size_t) n_kb * sizeof(block_q8_0);
+    const float * b_row = B + (size_t) min(gn, N - 1) * (size_t) sb1;
+    const half2 z2 = __float2half2_rn(0.0f);
+
+    float mixed_acc[4][4] = {};
+    const int row0 = bx * 64 + tx * 4;
+
+    for (int ih = 0; ih < 4; ++ih) {
+        const int gm_full = ih * M_out + gm_local;
+        const char * a_row = reinterpret_cast<const char *>(A_void) + (size_t) min(gm_full, 4 * M_out - 1) * row_bytes;
+
+        if (n_kb > 0) {
+            half d0 = __float2half(0.0f);
+            uint2 q0 = make_uint2(0, 0);
+            float4 b0 = make_float4(0, 0, 0, 0), b1 = make_float4(0, 0, 0, 0);
+            if (gm_local < M_out) {
+                d0 = *reinterpret_cast<const half *>(a_row);
+                q0 = *reinterpret_cast<const uint2 *>(a_row + 2 + lane * 8);
+            }
+            if (gn < N) {
+                b0 = *reinterpret_cast<const float4 *>(b_row + lane * 8);
+                b1 = *reinterpret_cast<const float4 *>(b_row + lane * 8 + 4);
+            }
+            half2 ah[4], bh[4];
+            q8g_dequant_8(q0, d0, ah);
+            q8g_cvt_f32_8(b0, b1, bh);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                As[0][lc + c][lr] = ah[c];
+                Bs[0][lc + c][lr] = bh[c];
+            }
+        }
+        __syncthreads();
+
+        float acc[4][4] = {};
+        half2 p[4][4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) p[i][j] = z2;
+
+        for (int kb = 0; kb < n_kb; ++kb) {
+            const int cur = kb & 1;
+            const int nxt = cur ^ 1;
+            half d0 = __float2half(0.0f);
+            uint2 q0 = make_uint2(0, 0);
+            float4 b0 = make_float4(0, 0, 0, 0), b1 = make_float4(0, 0, 0, 0);
+            if (kb + 1 < n_kb) {
+                if (gm_local < M_out) {
+                    const char * blk = a_row + (size_t) (kb + 1) * sizeof(block_q8_0);
+                    d0 = *reinterpret_cast<const half *>(blk);
+                    q0 = *reinterpret_cast<const uint2 *>(blk + 2 + lane * 8);
+                }
+                if (gn < N) {
+                    const float * bp = b_row + (size_t) ((kb + 1) << 5) + lane * 8;
+                    b0 = *reinterpret_cast<const float4 *>(bp);
+                    b1 = *reinterpret_cast<const float4 *>(bp + 4);
+                }
+            }
+
+            uint4 va[2], vb[2];
+            va[0] = *reinterpret_cast<const uint4 *>(&As[cur][0][tx * 4]);
+            vb[0] = *reinterpret_cast<const uint4 *>(&Bs[cur][0][ty * 4]);
+#pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                if (kk + 1 < 16) {
+                    va[(kk + 1) & 1] = *reinterpret_cast<const uint4 *>(&As[cur][kk + 1][tx * 4]);
+                    vb[(kk + 1) & 1] = *reinterpret_cast<const uint4 *>(&Bs[cur][kk + 1][ty * 4]);
+                }
+                const half2 * av = reinterpret_cast<const half2 *>(&va[kk & 1]);
+                const half2 * bv = reinterpret_cast<const half2 *>(&vb[kk & 1]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) p[i][j] = __hfma2(av[i], bv[j], p[i][j]);
+            }
+
+            if ((kb & 3) == 3 || kb + 1 == n_kb) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        ggml_gfx900_acc_half2_f32<1>(acc[i][j], p[i][j]);
+                        p[i][j] = z2;
+                    }
+            }
+
+            if (kb + 1 < n_kb) {
+                half2 ah[4], bh[4];
+                q8g_dequant_8(q0, d0, ah);
+                q8g_cvt_f32_8(b0, b1, bh);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    As[nxt][lc + c][lr] = ah[c];
+                    Bs[nxt][lc + c][lr] = bh[c];
+                }
+                __syncthreads();
+            }
+        }
+
+        const float * xn_ih = xn + (size_t) ih * (size_t) sx1 + row0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int col = by * 64 + ty * 4 + j;
+            if (col < N) {
+                if (row0 + 3 < M_out) {
+                    const float4 xv = *reinterpret_cast<const float4 *>(xn_ih + (size_t) col * (size_t) sx2);
+                    mixed_acc[0][j] += xv.x * __builtin_amdgcn_rcpf(1.0f + __expf(-acc[0][j]));
+                    mixed_acc[1][j] += xv.y * __builtin_amdgcn_rcpf(1.0f + __expf(-acc[1][j]));
+                    mixed_acc[2][j] += xv.z * __builtin_amdgcn_rcpf(1.0f + __expf(-acc[2][j]));
+                    mixed_acc[3][j] += xv.w * __builtin_amdgcn_rcpf(1.0f + __expf(-acc[3][j]));
+                } else {
+                    const float * xp = xn_ih + (size_t) col * (size_t) sx2;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        if (row0 + i < M_out) {
+                            mixed_acc[i][j] += xp[i] * __builtin_amdgcn_rcpf(1.0f + __expf(-acc[i][j]));
+                        }
+                    }
+                }
+            }
+        }
+        if (ih < 3) {
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = by * 64 + ty * 4 + j;
+        if (col < N) {
+            if (row0 + 3 < M_out) {
+                *reinterpret_cast<float4 *>(dst + (size_t) col * (size_t) sd1 + row0) = make_float4(
+                    mixed_acc[0][j] * scale,
+                    mixed_acc[1][j] * scale,
+                    mixed_acc[2][j] * scale,
+                    mixed_acc[3][j] * scale);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (row0 + i < M_out) {
+                        dst[(size_t) col * (size_t) sd1 + row0 + i] = mixed_acc[i][j] * scale;
+                    }
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(A_void, B, xn, dst, M_out, N, K, sb1, sx1, sx2, sd1, scale);
+#endif
+}
+
+
+
+
 #endif // GGML_USE_HIP
