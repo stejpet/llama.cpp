@@ -1206,6 +1206,8 @@ private:
 
     // slots / clients
     std::vector<server_slot> slots;
+    size_t  rr_pp_slot          = 0;
+    int32_t mixed_decode_streak = 0;
 
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
@@ -4149,10 +4151,52 @@ private:
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
 
+        static const bool fair_pp = []() {
+            const char * e = std::getenv("LLAMA_SERVER_FAIR_PP");
+            return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+        }();
+        static const int32_t mixed_decode_burst = []() -> int32_t {
+            const char * e = std::getenv("LLAMA_SERVER_MIXED_DECODE_BURST");
+            return e ? std::atoi(e) : 8;
+        }();
+        static const int32_t mixed_pp_chunk = []() -> int32_t {
+            const char * e = std::getenv("LLAMA_SERVER_MIXED_PP_CHUNK");
+            return e ? std::atoi(e) : 2048;
+        }();
+
+        bool has_generating_slot = false;
+        bool has_ready_pp_slot   = false;
+        if (mixed_decode_burst > 0 && slots.size() > 1) {
+            for (const auto & sl : slots) {
+                if (!sl.is_processing() || sl.task->type == SERVER_TASK_TYPE_TTS || sl.task->type == SERVER_TASK_TYPE_REALTIME || sl.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
+                    continue;
+                }
+                if (sl.state == SLOT_STATE_GENERATING) {
+                    has_generating_slot = true;
+                } else if (sl.state == SLOT_STATE_STARTED || sl.state == SLOT_STATE_PROCESSING_PROMPT) {
+                    has_ready_pp_slot = true;
+                }
+            }
+        }
+        bool skip_generating_for_pp = false;
+        bool skip_pp_for_decode     = false;
+        if (has_generating_slot && has_ready_pp_slot) {
+            if (mixed_decode_streak < mixed_decode_burst) {
+                skip_pp_for_decode = true;
+                mixed_decode_streak++;
+            } else {
+                skip_generating_for_pp = true;
+                mixed_decode_streak = 0;
+            }
+        } else {
+            mixed_decode_streak = 0;
+        }
+
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
         // determine which slots are generating and drafting
+        if (!skip_generating_for_pp)
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
@@ -4291,13 +4335,28 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
-        // next, batch any pending prompts without exceeding n_batch
-        if (params_base.cont_batching || batch.size() == 0) {
-            bool add_ok = true; // false means the batch is full, skip remaining slots
+        // next, batch any pending prompts without exceeding n_batch_pp
+        const int32_t n_batch_pp = skip_generating_for_pp
+            ? std::min<int32_t>(n_batch, std::max<int32_t>(n_ubatch, mixed_pp_chunk))
+            : n_batch;
 
-            iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+        if (!skip_pp_for_decode && (params_base.cont_batching || batch.size() == 0)) {
+            bool add_ok = true; // false means the batch is full, skip remaining slots
+            const size_t n_slots   = slots.size();
+            const size_t start_idx = (fair_pp && n_slots > 1) ? (rr_pp_slot % n_slots) : 0;
+            size_t first_pp_slot   = n_slots;
+
+            auto process_pp_slot = [&](server_slot & slot, size_t slot_idx) {
+                if (!add_ok || batch.size() >= n_batch_pp) {
                     return; // batch is full, skip remaining slots
+                }
+                if (fair_pp && n_slots > 1 && first_pp_slot < n_slots && batch.size() >= n_ubatch) {
+                    // Only isolate a finishing shorter prompt from a huge (> n_batch remaining) prompt;
+                    // let two finishing prompts share the tail batch for full 3-GPU pipeline utilization.
+                    const int32_t rem = slot.task ? (slot.task->n_tokens() - slot.prompt.n_tokens()) : 0;
+                    if (rem > n_batch_pp - (int32_t) batch.size()) {
+                        return;
+                    }
                 }
 
                 if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -4790,7 +4849,7 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_pp) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4930,10 +4989,24 @@ private:
                     }
                 }
 
+                if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
+                    if (first_pp_slot == n_slots && batch.size() > 0) {
+                        first_pp_slot = slot_idx;
+                    }
+                }
+
                 if (!slot_batched) {
                     slot_batched = &slot;
                 }
-            });
+            };
+
+            for (size_t k = 0; k < n_slots; ++k) {
+                const size_t idx = (start_idx + k) % n_slots;
+                process_pp_slot(slots[idx], idx);
+            }
+            if (fair_pp && n_slots > 1 && first_pp_slot < n_slots) {
+                rr_pp_slot = (first_pp_slot + 1) % n_slots;
+            }
         }
     }
 

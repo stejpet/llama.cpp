@@ -229,7 +229,7 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 256, 256, 32, 256, 1,  32,  32)
 
     // Q8_0 KV at DKQ=DV=256 on gfx900: occ=1 avoids 128-VGPR spill cap; nbatch_fa=32 doubles split-K parallelism at decode!
-    GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0, 256, 256,  8, 256, 1,  64,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0, 256, 256,  8, 256, 1,  32,  64)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0, 256, 256, 16, 256, 1,  32,  64)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0, 256, 256, 32, 256, 1,  32,  64)
 
@@ -439,13 +439,18 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(
 
 #ifdef GGML_USE_HIP
 // The sparse launch pins ncols1 == 1, so the ncols2 parameter is the total number of Q columns per block.
-// Sparse attention is only implemented for FP16 data.
+// Sparse attention is implemented for FP16 data and natively for Q8_0 DKQ=DV=256 GQA8 (e.g. Qwen4 QSA).
 static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
         const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
-    return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
+    const bool supported_type =
+        (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) ||
+        (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0 && DKQ == 256 && DV == 256 && ncols2 == 8);
+    return supported_type && DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
            ggml_cuda_fattn_tile_get_config_amd_impl(type_K, type_V, DKQ, DV, ncols2) != 0 &&
            ggml_cuda_fattn_tile_get_config_amd_rdna_impl(type_K, type_V, DKQ, DV, ncols2) != 0;
 }
+
+bool ggml_hip_fa_sparse_q8_enabled();
 
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
 #endif // GGML_USE_HIP
@@ -1240,12 +1245,12 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
 
 #ifdef GGML_USE_HIP
     if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(type_K, type_V, DKQ, DV, ncols2, use_logit_softcap)) {
-        if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
+        if ((type_K == GGML_TYPE_F16 || ggml_hip_fa_sparse_q8_enabled()) && ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
             const int nwarps = ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, ncols2, cc) / warp_size;
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, ncols2, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, 1, ncols2, use_logit_softcap, false, type_K, type_V, false, true>;
             launch_fattn<DV, 1, ncols2, T_K, T_V>
-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, true, warp_size);
+                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, true, warp_size);
             return;
         }
     }

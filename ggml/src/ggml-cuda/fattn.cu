@@ -485,6 +485,11 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
                 return (n_kv_max <= DKQ && n_kv >= 16384) ||
                        (n_kv >= 32768 && (Q->ne[1] == 1 || n_kv_max <= 2*DKQ));
             }
+            const bool native_q8_sparse = ggml_hip_fa_sparse_q8_enabled() &&
+                K->type == GGML_TYPE_Q8_0 && dst->src[2]->type == GGML_TYPE_Q8_0 && (gqa_ratio % 8 == 0);
+            if (native_q8_sparse && Q->ne[1] <= 8) {
+                return n_kv >= 8192; // n_kv_max <= n_kv/4 already checked above (>=4x KV savings, zero dequant)
+            }
             return n_kv >= 4096 && (Q->ne[1] == 1 || n_kv_max < n_kv/8);
         }
         if (DKQ == 320 && DV == 256) {
@@ -1187,8 +1192,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const bool quantized_kv = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
     const bool fast_convert = ggml_is_contiguously_allocated(K) && ggml_is_contiguously_allocated(V) &&
         (!GGML_CUDA_CC_IS_RDNA(cc) || n_kv >= 8192);
+    const bool native_quant_sparse = ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst);
     if (tile_kernel != BEST_FATTN_KERNEL_NONE &&
-            gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || Q->ne[1] > 2 || (gqa_ratio >= 12 && fast_convert)) &&
+            gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || native_quant_sparse || Q->ne[1] > 2 || (gqa_ratio >= 12 && fast_convert)) &&
             ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, Q->ne[0], V->ne[0])) {
         return BEST_FATTN_KERNEL_TILE;
     }
