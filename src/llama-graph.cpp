@@ -1921,7 +1921,7 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
-ggml_tensor * llm_graph_context::build_lora_mm(
+ggml_tensor * llm_graph_context::build_lora_mm_base(
           ggml_tensor * w,
           ggml_tensor * cur) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
@@ -1933,7 +1933,13 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     }
 
     prec_policy.apply(res, w);
+    return res;
+}
 
+ggml_tensor * llm_graph_context::build_lora_apply(
+          ggml_tensor * w,
+          ggml_tensor * res,
+          ggml_tensor * cur) const {
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
         if (lw == nullptr) {
@@ -1953,6 +1959,12 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     }
 
     return res;
+}
+
+ggml_tensor * llm_graph_context::build_lora_mm(
+          ggml_tensor * w,
+          ggml_tensor * cur) const {
+    return build_lora_apply(w, build_lora_mm_base(w, cur), cur);
 }
 
 llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
@@ -2153,8 +2165,21 @@ llm_graph_qkv llm_graph_context::build_qkv(
             Vcur = ggml_cont(ctx0, Vcur);
         }
     } else {
-        // separate Q/K/V path
-        Qcur = build_lora_mm(layer.wq, cur);
+        // separate Q/K/V path: keep base Q/K/V MUL_MATs consecutive even when LoRAs are active
+        // so backend multi-MUL_MAT fusion (e.g. Q+K+V) still triggers on all layers.
+        static const bool lora_qkv_batch = []() {
+            const char * e = std::getenv("LLAMA_LORA_QKV_BATCH");
+            return e ? std::atoi(e) != 0 : true;
+        }();
+        ggml_tensor * Q_base = build_lora_mm_base(layer.wq, cur);
+        ggml_tensor * K_base = build_lora_mm_base(layer.wk, cur);
+        ggml_tensor * V_base = build_lora_mm_base(layer.wv, cur);
+        if (lora_qkv_batch && !loras->empty()) {
+            ggml_build_forward_expand(gf, Q_base);
+            ggml_build_forward_expand(gf, K_base);
+            ggml_build_forward_expand(gf, V_base);
+        }
+        Qcur = build_lora_apply(layer.wq, Q_base, cur);
         if (reshape) {
             cb(Qcur, "Qcur", il);
         }
@@ -2168,7 +2193,7 @@ llm_graph_qkv llm_graph_context::build_qkv(
             Qcur = ggml_clamp(ctx0, Qcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
             cb(Qcur, "Qcur_clamped", il);
         }
-        Kcur = build_lora_mm(layer.wk, cur);
+        Kcur = build_lora_apply(layer.wk, K_base, cur);
         if (reshape) {
             cb(Kcur, "Kcur", il);
         }
@@ -2182,7 +2207,7 @@ llm_graph_qkv llm_graph_context::build_qkv(
             Kcur = ggml_clamp(ctx0, Kcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
             cb(Kcur, "Kcur_clamped", il);
         }
-        Vcur = build_lora_mm(layer.wv, cur);
+        Vcur = build_lora_apply(layer.wv, V_base, cur);
         if (reshape) {
             cb(Vcur, "Vcur", il);
         }

@@ -933,6 +933,107 @@ static __global__ void dsv4_hc_post_nocomb_rms_norm_mul_f32_vec4(
     }
 }
 
+
+// Strike D3: Decode-only (n_tokens <= 8) fused DSV4_HC_POST + RMS_NORM + MUL(w_norm) [+ inline block_q8_1]!
+// Grid = (4 streams, n_tokens), Block = 512 threads (4 floats/thr = 2048 elems).
+// Matches rms_norm_f32<512>'s exact 1-barrier reduction order + 8-lane DPP Q8_1 (0 extra barriers, ~32 VGPR, 0 B spills!).
+template <bool gated, bool emit_q8_1>
+__launch_bounds__(512)
+static __global__ void dsv4_hc_post_nocomb_rms_norm_mul_f32_vec4_decode(
+        const float * __restrict__ x,
+        const float * __restrict__ residual,
+        const float * __restrict__ post,
+        const float * __restrict__ w_norm,
+        float * __restrict__ cur_dst,
+        float * __restrict__ xn_dst,
+        block_q8_1 * __restrict__ q8_dst,
+        int64_t sx1_4,
+        int64_t sr1_4,
+        int64_t sr2_4,
+        int64_t sp0,
+        int64_t sp1,
+        int64_t sw1_4,
+        int64_t sd1_4,
+        int64_t sd2_4,
+        int64_t sxn1_4,
+        int64_t sxn2_4,
+        int64_t q8_stride_row,
+        float gate_scale_in,
+        float gate_scale_out,
+        float eps) {
+    const int ih      = blockIdx.x;  // 0..3
+    const int it      = blockIdx.y;  // 0..n_tokens-1
+    const int tid     = threadIdx.x; // 0..511 (512 * float4 = 2048)
+    const int warp_id = tid >> 6;    // 0..7
+    const int lane_id = tid & 63;    // 0..63
+
+    const float4 xv = reinterpret_cast<const float4 *>(x)[it * sx1_4 + tid];
+    const float4 rv = reinterpret_cast<const float4 *>(residual)[it * sr2_4 + ih * sr1_4 + tid];
+    const float4 wv = reinterpret_cast<const float4 *>(w_norm)[ih * sw1_4 + tid];
+    const float  pr = post[ih * sp0 + it * sp1];
+    float pv;
+    if constexpr (gated) {
+#if defined(__gfx900__)
+        pv = gate_scale_out * __builtin_amdgcn_rcpf(1.0f + __expf(-(gate_scale_in * pr)));
+#else
+        pv = gate_scale_out / (1.0f + expf(-(gate_scale_in * pr)));
+#endif
+    } else {
+        pv = pr;
+    }
+
+    const float4 ov = make_float4(xv.x * pv + rv.x, xv.y * pv + rv.y, xv.z * pv + rv.z, xv.w * pv + rv.w);
+    reinterpret_cast<float4 *>(cur_dst)[it * sd2_4 + ih * sd1_4 + tid] = ov;
+
+    float sq = ov.x * ov.x + ov.y * ov.y + ov.z * ov.z + ov.w * ov.w;
+    sq = warp_reduce_sum<64>(sq);
+
+    __shared__ float s_sum[8];
+    if (lane_id == 0) {
+        s_sum[warp_id] = sq;
+    }
+    __syncthreads();
+
+    float total = lane_id < 8 ? s_sum[lane_id] : 0.0f;
+    total = warp_reduce_sum<64>(total);
+#if defined(__gfx900__)
+    const float sc = __builtin_amdgcn_rsqf(total * __builtin_amdgcn_rcpf(2048.0f) + eps);
+#else
+    const float sc = rsqrtf(total / 2048.0f + eps);
+#endif
+
+    const float4 yv = make_float4((sc * ov.x) * wv.x, (sc * ov.y) * wv.y, (sc * ov.z) * wv.z, (sc * ov.w) * wv.w);
+    reinterpret_cast<float4 *>(xn_dst)[it * sxn2_4 + ih * sxn1_4 + tid] = yv;
+
+    if constexpr (emit_q8_1) {
+        // 8 threads x 4 floats = 32 floats = 1 exact block_q8_1 (zero barriers, zero LDS!)
+        float amax = fmaxf(fmaxf(fabsf(yv.x), fabsf(yv.y)), fmaxf(fabsf(yv.z), fabsf(yv.w)));
+        amax = warp_reduce_max<8>(amax);
+#if defined(__gfx900__)
+        const float d     = amax * (1.0f / 127.0f);
+        const float d_inv = (amax == 0.0f) ? 0.0f : 127.0f * __builtin_amdgcn_rcpf(amax);
+        const char4 q4    = make_char4(
+            (int8_t) rintf(yv.x * d_inv),
+            (int8_t) rintf(yv.y * d_inv),
+            (int8_t) rintf(yv.z * d_inv),
+            (int8_t) rintf(yv.w * d_inv));
+#else
+        const float d     = amax / 127.0f;
+        const char4 q4    = (amax == 0.0f) ? make_char4(0, 0, 0, 0) : make_char4(
+            (int8_t) roundf(yv.x / d),
+            (int8_t) roundf(yv.y / d),
+            (int8_t) roundf(yv.z / d),
+            (int8_t) roundf(yv.w / d));
+#endif
+        const int sum_q = warp_reduce_sum<8>((int) q4.x + (int) q4.y + (int) q4.z + (int) q4.w);
+        block_q8_1 * b  = q8_dst + (int64_t)(it * 4 + ih) * q8_stride_row + (tid >> 3);
+        reinterpret_cast<char4 *>(b->qs)[tid & 7] = q4;
+        if ((tid & 7) == 0) {
+            b->ds = make_half2(d, d * (float) sum_q);
+        }
+    }
+}
+
 bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * hc_post,
@@ -975,8 +1076,17 @@ bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul(
     const int64_t n_embd   = residual->ne[0];
     const int64_t hc       = residual->ne[1];
     const int64_t n_tokens = residual->ne[2];
-    if (n_embd != 2048 || hc != 4 || n_tokens <= 8 || residual->ne[3] != 1) {
+    if (n_embd != 2048 || hc != 4 || n_tokens < 1 || residual->ne[3] != 1) {
         return false;
+    }
+    if (n_tokens <= 8) {
+        static const bool dec_enabled = []() {
+            const char * e = getenv("GGML_HIP_HC_POST_NORM_DECODE_FUSE");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        if (!dec_enabled) {
+            return false;
+        }
     }
     if (w_norm->ne[0] != n_embd || w_norm->ne[1] != hc || w_norm->ne[2] != 1 || w_norm->ne[3] != 1 ||
         !ggml_is_contiguous(w_norm)) {
@@ -1001,6 +1111,41 @@ bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul(
     memcpy(&eps, rms_norm->op_params, sizeof(float));
     const float gate_in  = gate_scale_in  ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
     const float gate_out = gate_scale_out ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
+
+    if (n_tokens <= 8) {
+        ggml_tensor * q8_scratch = ggml_cuda_convert_scratch(mul_dst);
+        const int64_t q8_stride_row = GGML_PAD(n_embd, MATRIX_ROW_PADDING) / QK8_1;
+        const int64_t nrows_q8 = hc * n_tokens;
+        const bool do_q8 = q8_scratch != nullptr && ctx.curr_stream_no == 0 && ggml_is_contiguous(mul_dst) &&
+                           q8_stride_row == 64 &&
+                           nrows_q8 * q8_stride_row * (int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(q8_scratch);
+        const dim3 gdims_dec(4, (uint32_t) n_tokens, 1);
+        const dim3 bdims_dec(512, 1, 1);
+        block_q8_1 * q8_ptr = do_q8 ? (block_q8_1 *) q8_scratch->data : nullptr;
+        auto run_dec = [&](auto g_tag, auto q_tag) {
+            dsv4_hc_post_nocomb_rms_norm_mul_f32_vec4_decode<decltype(g_tag)::value, decltype(q_tag)::value>
+                <<<gdims_dec, bdims_dec, 0, ctx.stream()>>>(
+                    (const float *) x->data, (const float *) residual->data, (const float *) post->data,
+                    (const float *) w_norm->data, (float *) hc_post->data, (float *) mul_dst->data, q8_ptr,
+                    x->nb[1] >> 4, residual->nb[1] >> 4, residual->nb[2] >> 4,
+                    post->nb[0] >> 2, post->nb[1] >> 2, w_norm->nb[1] >> 4,
+                    hc_post->nb[1] >> 4, hc_post->nb[2] >> 4,
+                    mul_dst->nb[1] >> 4, mul_dst->nb[2] >> 4,
+                    q8_stride_row, gate_in, gate_out, eps);
+        };
+        if (gated) {
+            if (do_q8) run_dec(std::true_type{},  std::true_type{});
+            else       run_dec(std::true_type{},  std::false_type{});
+        } else {
+            if (do_q8) run_dec(std::false_type{}, std::true_type{});
+            else       run_dec(std::false_type{}, std::false_type{});
+        }
+        CUDA_CHECK(cudaGetLastError());
+        if (do_q8) {
+            ctx.convert_scratch_set(q8_scratch, nrows_q8, GGML_TYPE_Q8_1);
+        }
+        return true;
+    }
 
     const int64_t bx = std::min<int64_t>(n_tokens, 256);
     const dim3 gdims(bx, 1, 1);

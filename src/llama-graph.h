@@ -1234,6 +1234,17 @@ struct llm_graph_context {
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
 
+    // do mat_mul with weight/input scale & precision policy, without LoRA deltas
+    ggml_tensor * build_lora_mm_base(
+              ggml_tensor * w,
+              ggml_tensor * cur) const;
+
+    // apply LoRA deltas for weight w onto an existing base matmul result
+    ggml_tensor * build_lora_apply(
+              ggml_tensor * w,
+              ggml_tensor * res,
+              ggml_tensor * cur) const;
+
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,

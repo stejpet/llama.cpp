@@ -10,6 +10,8 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 int get_mmvq_mmid_max_batch(ggml_type type, int cc);
 
 bool ggml_cuda_mul_mat_vec_q8_0_multi(ggml_backend_cuda_context & ctx, int n_mat, ggml_tensor * const * nodes);
+bool ggml_cuda_mul_mat_vec_q8_0_small_k256_silu(
+    ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * silu_src, ggml_tensor * dst);
 
 bool ggml_cuda_mul_mat_vec_q8_0_chunked_saddr(
     ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
@@ -31,3 +33,7 @@ void ggml_cuda_mul_mat_vec_q_moe_down_fused(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
     const ggml_tensor * expert_scale, const ggml_tensor * weights, ggml_tensor * dst);
+
+bool ggml_cuda_mul_mat_vec_q8_0_k512_shexp_add(
+    ggml_backend_cuda_context & ctx, const ggml_tensor * w_down, const ggml_tensor * shexp_glu,
+    const ggml_tensor * w_gate, const ggml_tensor * cur, const ggml_tensor * moe_out, ggml_tensor * dst);

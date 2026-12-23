@@ -519,7 +519,13 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 #if defined(__gfx900__) && defined(GGML_MMQ_Q6_K_VEGA_FP16)
     if constexpr (type == GGML_TYPE_Q6_K && !has_fusion && I == 64 && nwarps == 4 && J <= 32) {
         mul_mat_q6_K_vega_fp16_loop<J, fallback, is_soa>(
-            x, offset_x, y, data_mul_mat_q, sum, stride_row_x, ncols_y, tile_x_i_max, kb0_start, kb0_stop, soa_n_blks_exp);
+            x, offset_x, y, data_mul_mat_q, sum, stride_row_x, ncols_y, tile_x_i_max, tile_y_j_sup, kb0_start, kb0_stop, soa_n_blks_exp);
+    } else
+#endif
+#if defined(__gfx900__) && defined(GGML_MMQ_Q8_0_VEGA_FP16)
+    if constexpr (type == GGML_TYPE_Q8_0 && !has_fusion && I == 64 && nwarps == 4 && J <= 32) {
+        mul_mat_q8_0_vega_fp16_loop<J, fallback>(
+            x, offset_x, y, data_mul_mat_q, sum, stride_row_x, ncols_y, tile_x_i_max, tile_y_j_sup, kb0_start, kb0_stop);
     } else
 #endif
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
@@ -1091,7 +1097,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const int nwarps = config.nthreads / warp_size;
     int nbytes_shared = mmq_get_nbytes_shared(config, cc);
 #if defined(GGML_USE_HIP)
-    if constexpr (type == GGML_TYPE_Q6_K && !has_fusion && J <= 32) {
+    if constexpr ((type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0) && !has_fusion && J <= 32) {
         if (cc == GGML_CUDA_CC_VEGA && config.I == 64 && nwarps == 4) {
             // Half-K (64 elems) LDS layout with stride=65 uint2s: <= 12.5 KiB -> 5-6 WGs/CU on gfx900!
             nbytes_shared = (int)(GGML_PAD(J, 4) * sizeof(int) + 16 * 65 * sizeof(uint2) + J * 32 * sizeof(half2));

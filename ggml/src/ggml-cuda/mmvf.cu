@@ -1337,3 +1337,134 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
             return false;
     }
 }
+
+#if defined(GGML_USE_HIP)
+template <int ncols_dst, bool even_r>
+static __global__ __launch_bounds__(256, 4) void mul_mat_vec_f16_lora_b_scale_add_wave64(
+        const half  * __restrict__ lora_b,
+        const float * __restrict__ tmp,
+        const float * __restrict__ res_base,
+        float       * __restrict__ dst,
+        const int                  r,
+        const int                  M,
+        const float                scale) {
+    __shared__ float tmp_s[ncols_dst][128];
+
+    const int tid = (int) threadIdx.y * 64 + (int) threadIdx.x;
+    const int total_tmp = ncols_dst * r;
+    for (int idx = tid; idx < total_tmp; idx += 256) {
+        const int n = idx / r;
+        const int k = idx - n * r;
+        tmp_s[n][k] = tmp[idx] * scale;
+    }
+    __syncthreads();
+
+    const int row_in_blk = tid >> 4; // 0..15 (16 rows per block)
+    const int lane_k     = tid & 15; // 0..15 (16 coalesced lanes per row)
+    const int row        = (int) blockIdx.x * 16 + row_in_blk;
+    if (row >= M) {
+        return;
+    }
+
+    float acc[ncols_dst];
+#pragma unroll
+    for (int n = 0; n < ncols_dst; ++n) {
+        acc[n] = 0.0f;
+    }
+
+    const half * row_ptr = lora_b + (int64_t) row * (int64_t) r;
+    if constexpr (even_r) {
+        const half2 * row_h2 = reinterpret_cast<const half2 *>(row_ptr);
+        const int r2 = r >> 1;
+        for (int k2 = lane_k; k2 < r2; k2 += 16) {
+            const float2 wf = __half22float2(row_h2[k2]);
+            const int k = k2 << 1;
+#pragma unroll
+            for (int n = 0; n < ncols_dst; ++n) {
+                acc[n] = fmaf(wf.x, tmp_s[n][k],     acc[n]);
+                acc[n] = fmaf(wf.y, tmp_s[n][k + 1], acc[n]);
+            }
+        }
+    } else {
+        for (int k = lane_k; k < r; k += 16) {
+            const float wf = __half2float(row_ptr[k]);
+#pragma unroll
+            for (int n = 0; n < ncols_dst; ++n) {
+                acc[n] = fmaf(wf, tmp_s[n][k], acc[n]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int n = 0; n < ncols_dst; ++n) {
+        acc[n] += __shfl_xor(acc[n], 8, 64);
+        acc[n] += __shfl_xor(acc[n], 4, 64);
+        acc[n] += __shfl_xor(acc[n], 2, 64);
+        acc[n] += __shfl_xor(acc[n], 1, 64);
+    }
+
+    if (lane_k == 0) {
+#pragma unroll
+        for (int n = 0; n < ncols_dst; ++n) {
+            const int64_t off = (int64_t) n * (int64_t) M + (int64_t) row;
+            dst[off] = res_base[off] + acc[n];
+        }
+    }
+}
+
+template <int ncols_dst>
+static void launch_lora_b_scale_add_n(
+        const half * lora_b, const float * tmp, const float * res_base, float * dst,
+        int r, int M, float scale, cudaStream_t stream) {
+    const dim3 block_dims(64, 4, 1);
+    const dim3 block_nums((M + 15) / 16, 1, 1);
+    const bool even_r = ((r & 1) == 0) && ((((uintptr_t) lora_b) & 3u) == 0u);
+    if (even_r) {
+        mul_mat_vec_f16_lora_b_scale_add_wave64<ncols_dst, true><<<block_nums, block_dims, 0, stream>>>(
+            lora_b, tmp, res_base, dst, r, M, scale);
+    } else {
+        mul_mat_vec_f16_lora_b_scale_add_wave64<ncols_dst, false><<<block_nums, block_dims, 0, stream>>>(
+            lora_b, tmp, res_base, dst, r, M, scale);
+    }
+}
+
+bool ggml_cuda_mul_mat_vec_f16_lora_b_scale_add(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * lora_b, const ggml_tensor * tmp, const ggml_tensor * res_base,
+        ggml_tensor * dst, float scale) {
+    static const bool enabled = []() {
+        const char * e = getenv("GGML_HIP_LORA_B_ADD_FUSE");
+        return e ? atoi(e) != 0 : true;
+    }();
+    if (!enabled) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    if (!GGML_CUDA_CC_IS_AMD(cc) || warp_size != 64) {
+        return false;
+    }
+    const int r = (int) lora_b->ne[0];
+    const int M = (int) lora_b->ne[1];
+    const int N = (int) tmp->ne[1];
+    if (r < 1 || r > 128 || M < 1 || N < 1 || N > 8) {
+        return false;
+    }
+    const half  * lb_d  = (const half  *) lora_b->data;
+    const float * tmp_d = (const float *) tmp->data;
+    const float * rb_d  = (const float *) res_base->data;
+    float       * dst_d = (float       *) dst->data;
+    cudaStream_t stream = ctx.stream();
+    switch (N) {
+        case 1: launch_lora_b_scale_add_n<1>(lb_d, tmp_d, rb_d, dst_d, r, M, scale, stream); return true;
+        case 2: launch_lora_b_scale_add_n<2>(lb_d, tmp_d, rb_d, dst_d, r, M, scale, stream); return true;
+        case 3: launch_lora_b_scale_add_n<3>(lb_d, tmp_d, rb_d, dst_d, r, M, scale, stream); return true;
+        case 4: launch_lora_b_scale_add_n<4>(lb_d, tmp_d, rb_d, dst_d, r, M, scale, stream); return true;
+        case 5: launch_lora_b_scale_add_n<5>(lb_d, tmp_d, rb_d, dst_d, r, M, scale, stream); return true;
+        case 6: launch_lora_b_scale_add_n<6>(lb_d, tmp_d, rb_d, dst_d, r, M, scale, stream); return true;
+        case 7: launch_lora_b_scale_add_n<7>(lb_d, tmp_d, rb_d, dst_d, r, M, scale, stream); return true;
+        case 8: launch_lora_b_scale_add_n<8>(lb_d, tmp_d, rb_d, dst_d, r, M, scale, stream); return true;
+        default: return false;
+    }
+}
+#endif

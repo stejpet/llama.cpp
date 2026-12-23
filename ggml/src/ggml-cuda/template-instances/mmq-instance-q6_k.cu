@@ -58,7 +58,7 @@ template <int J, bool fallback, bool is_soa = false>
 static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
         int * __restrict__ data_mul_mat_q, float * __restrict__ sum,
-        const int stride_row_x, const int ncols_y, const int tile_x_i_max,
+        const int stride_row_x, const int ncols_y, const int tile_x_i_max, const int tile_y_j_sup,
         const int kb0_start, const int kb0_stop, const int soa_n_blks_exp = 0) {
     constexpr int nwarps = 4;
     constexpr int ncols_per_warp = J / nwarps;
@@ -86,6 +86,7 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
     const int kb0_stop_u  = __builtin_amdgcn_readfirstlane(kb0_stop);
     const int ncols_y_u   = __builtin_amdgcn_readfirstlane(ncols_y);
     const int tile_imax_u = __builtin_amdgcn_readfirstlane(tile_x_i_max);
+    const int j_sup_u     = __builtin_amdgcn_readfirstlane(tile_y_j_sup);
     const uint32_t soa_u  = (uint32_t) __builtin_amdgcn_readfirstlane(soa_n_blks_exp);
 
     if constexpr (is_soa && !fallback && (J == 8 || J == 16 || J == 24 || J == 32)) {
@@ -149,9 +150,11 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
             }
         };
 
+        const bool j16_gt8 = (J == 16) ? (j_sup_u > 8) : true;
+
         auto unpack_y = [&](const uint32_t yd0, const uint32_t yq0, const uint32_t yd1, const uint32_t yq1) __attribute__((always_inline)) {
-            if constexpr (J == 8) {
-                if (tid < 128) {
+            if constexpr (J == 8 || J == 16) {
+                if ((J == 16 && j16_gt8) || tid < 128) {
                     const half2 d8 = __float2half2_rn(__int_as_float((int) yd0));
                     const half2 by = __hmul2(bias_q8, d8);
                     const uint32_t u = yq0 ^ 0x80808080u;
@@ -190,6 +193,61 @@ static __device__ __forceinline__ void mul_mat_q6_K_vega_fp16_loop(
 
         auto fma_sub = [&](half2 * acc) __attribute__((always_inline)) {
             __syncthreads();
+            if constexpr (J == 16) {
+                if (j16_gt8) {
+#pragma unroll 2
+                    for (int k4 = 0; k4 < K4_Y; ++k4) {
+                        const uint2 x01 = tile_x_u2[(2 * k4 + 0) * X_STRIDE + i_lane];
+                        const uint2 x23 = tile_x_u2[(2 * k4 + 1) * X_STRIDE + i_lane];
+                        const uint4 yv0 = tile_y_u4[(0 * nwarps + threadIdx.y) * K4_Y + k4];
+                        const uint4 yv1 = tile_y_u4[(1 * nwarps + threadIdx.y) * K4_Y + k4];
+                        const half2 x0 = mmq_u32_to_half2(x01.x);
+                        const half2 x1 = mmq_u32_to_half2(x01.y);
+                        const half2 x2 = mmq_u32_to_half2(x23.x);
+                        const half2 x3 = mmq_u32_to_half2(x23.y);
+                        acc[0] = __hfma2(x0, mmq_u32_to_half2(yv0.x), acc[0]);
+                        acc[0] = __hfma2(x1, mmq_u32_to_half2(yv0.y), acc[0]);
+                        acc[0] = __hfma2(x2, mmq_u32_to_half2(yv0.z), acc[0]);
+                        acc[0] = __hfma2(x3, mmq_u32_to_half2(yv0.w), acc[0]);
+                        const uint4 yv2 = tile_y_u4[(2 * nwarps + threadIdx.y) * K4_Y + k4];
+                        acc[1] = __hfma2(x0, mmq_u32_to_half2(yv1.x), acc[1]);
+                        acc[1] = __hfma2(x1, mmq_u32_to_half2(yv1.y), acc[1]);
+                        acc[1] = __hfma2(x2, mmq_u32_to_half2(yv1.z), acc[1]);
+                        acc[1] = __hfma2(x3, mmq_u32_to_half2(yv1.w), acc[1]);
+                        const uint4 yv3 = tile_y_u4[(3 * nwarps + threadIdx.y) * K4_Y + k4];
+                        acc[2] = __hfma2(x0, mmq_u32_to_half2(yv2.x), acc[2]);
+                        acc[2] = __hfma2(x1, mmq_u32_to_half2(yv2.y), acc[2]);
+                        acc[2] = __hfma2(x2, mmq_u32_to_half2(yv2.z), acc[2]);
+                        acc[2] = __hfma2(x3, mmq_u32_to_half2(yv2.w), acc[2]);
+                        acc[3] = __hfma2(x0, mmq_u32_to_half2(yv3.x), acc[3]);
+                        acc[3] = __hfma2(x1, mmq_u32_to_half2(yv3.y), acc[3]);
+                        acc[3] = __hfma2(x2, mmq_u32_to_half2(yv3.z), acc[3]);
+                        acc[3] = __hfma2(x3, mmq_u32_to_half2(yv3.w), acc[3]);
+                    }
+                } else {
+#pragma unroll 2
+                    for (int k4 = 0; k4 < K4_Y; ++k4) {
+                        const uint2 x01 = tile_x_u2[(2 * k4 + 0) * X_STRIDE + i_lane];
+                        const uint2 x23 = tile_x_u2[(2 * k4 + 1) * X_STRIDE + i_lane];
+                        const uint4 yv0 = tile_y_u4[(0 * nwarps + threadIdx.y) * K4_Y + k4];
+                        const uint4 yv1 = tile_y_u4[(1 * nwarps + threadIdx.y) * K4_Y + k4];
+                        const half2 x0 = mmq_u32_to_half2(x01.x);
+                        const half2 x1 = mmq_u32_to_half2(x01.y);
+                        const half2 x2 = mmq_u32_to_half2(x23.x);
+                        const half2 x3 = mmq_u32_to_half2(x23.y);
+                        acc[0] = __hfma2(x0, mmq_u32_to_half2(yv0.x), acc[0]);
+                        acc[1] = __hfma2(x0, mmq_u32_to_half2(yv1.x), acc[1]);
+                        acc[0] = __hfma2(x1, mmq_u32_to_half2(yv0.y), acc[0]);
+                        acc[1] = __hfma2(x1, mmq_u32_to_half2(yv1.y), acc[1]);
+                        acc[0] = __hfma2(x2, mmq_u32_to_half2(yv0.z), acc[0]);
+                        acc[1] = __hfma2(x2, mmq_u32_to_half2(yv1.z), acc[1]);
+                        acc[0] = __hfma2(x3, mmq_u32_to_half2(yv0.w), acc[0]);
+                        acc[1] = __hfma2(x3, mmq_u32_to_half2(yv1.w), acc[1]);
+                    }
+                }
+                __syncthreads();
+                return;
+            }
 #pragma unroll 2
             for (int k4 = 0; k4 < K4_Y; ++k4) {
                 const uint2 x01 = tile_x_u2[(2 * k4 + 0) * X_STRIDE + i_lane];

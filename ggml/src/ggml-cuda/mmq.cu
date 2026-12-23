@@ -176,6 +176,32 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
+#if defined(GGML_USE_HIP)
+static inline int64_t ggml_hip_q6k_mmq_adjust_ncols(const ggml_type type, const void * x_data, const bool fallback, const int cc, int64_t ncols_opt) {
+    if (cc != GGML_CUDA_CC_VEGA || fallback) {
+        return ncols_opt;
+    }
+    if (type == GGML_TYPE_Q6_K && ggml_hip_is_q6k_soa(x_data)) {
+        static const bool j16_tail = []() {
+            const char * e = getenv("GGML_HIP_Q6K_MMQ_J16_TAIL");
+            return e ? atoi(e) != 0 : true;
+        }();
+        if (j16_tail && ncols_opt <= 8) {
+            return 16;
+        }
+    } else if (type == GGML_TYPE_Q8_0) {
+        static const bool q8_j16_tail = []() {
+            const char * e = getenv("GGML_HIP_Q8_MMQ_J16_TAIL");
+            return e ? atoi(e) != 0 : true;
+        }();
+        if (q8_j16_tail && ncols_opt <= 8) {
+            return 16;
+        }
+    }
+    return ncols_opt;
+}
+#endif
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -272,6 +298,9 @@ void ggml_cuda_mul_mat_q(
                     (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)) {
                 ncols_opt = ncols_opt <= 8 ? 16 : 32;
             }
+#if defined(GGML_USE_HIP)
+            ncols_opt = ggml_hip_q6k_mmq_adjust_ncols(src0->type, src0->data, fallback, cc, ncols_opt);
+#endif
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
@@ -517,7 +546,13 @@ bool ggml_cuda_mul_mat_id_moe_mmq_fused(
         return false;
     }
 
-    const int64_t ncols_opt = (ne12 * n_expert_used + ne02 - 1) / ne02;
+    int64_t ncols_opt = (ne12 * n_expert_used + ne02 - 1) / ne02;
+#if defined(GGML_USE_HIP)
+    if (w_up->type == w_down->type && !fb_up && !fb_down &&
+            ggml_hip_is_q6k_soa(w_up->data) && ggml_hip_is_q6k_soa(w_down->data)) {
+        ncols_opt = ggml_hip_q6k_mmq_adjust_ncols(w_up->type, w_up->data, false, cc, ncols_opt);
+    }
+#endif
     int nthreads_gu = 0, nthreads_down = 0;
     const int J_gu   = ggml_cuda_mmq_get_J_best(w_up->type,   ncols_opt, fb_up,   cc, smpbo, prec_up,   &nthreads_gu);
     const int J_down = ggml_cuda_mmq_get_J_best(w_down->type, ncols_opt, fb_down, cc, smpbo, prec_down, &nthreads_down);
