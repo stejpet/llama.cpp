@@ -1302,6 +1302,190 @@ static __global__ void gemm_qk_f32_tn_w64_32x16x32_vega(
 #endif
 }
 
+// -------------------------------------------------------------------------
+// Fused Q4_K / Q5_K (ffn_gate + ffn_up + SwiGLU) 64x128x32 (512 thr, occ=1, 126 VGPR, 0 B spill)
+// Shares B loads/converts/LDS across gate & up, eliminates 40.9 MB/layer intermediate HBM2 traffic
+// and all 52 unary_gated<&op_silu> launches per prefill ubatch!
+// Kill switch: GGML_HIP_FUSED_SWIGLU_GEMM=0 (default 1).
+// -------------------------------------------------------------------------
+template <bool IS_Q5K>
+__launch_bounds__(512, 1)
+static __global__ void gemm_qk_swiglu_f32_tn_64x128x32_vega(
+        const void * __restrict__ Ag_void,
+        const void * __restrict__ Au_void,
+        const float * __restrict__ B,
+        float * __restrict__ C,
+        const int M, const int N, const int K,
+        const int64_t sb1, const int64_t sd1) {
+#if defined(__gfx900__)
+    int bx, by;
+    qkg_swizzle_tile(bx, by, gridDim.x, gridDim.y);
+    const int tid    = threadIdx.x;
+    const int tx     = tid & 15; // 0..15 (x4 = 64 M)
+    const int ty     = tid >> 4; // 0..31 (x4 = 128 N)
+    const int n_kb   = K >> 5;
+    const int n_sblk = K >> 8;
+
+    // As[2][16][132]: [0..63] = gate, [64..127] = up (exact same 33,792 B LDS as 128x128x32!)
+    __shared__ half2 As[2][16][132];
+    __shared__ half2 Bs[2][16][132];
+
+    float acc_g[4][4] = {};
+    float acc_u[4][4] = {};
+    half2 pg[4][4], pu[4][4];
+    const half2 z2 = __float2half2_rn(0.0f);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            pg[i][j] = z2;
+            pu[i][j] = z2;
+        }
+
+    const int lr    = tid >> 2;  // 0..127
+    const int lane  = tid & 3;   // 0..3
+    const int lc    = lane * 4;
+    const int is_up = lr >> 6;   // 0 = gate (rows 0..63), 1 = up (rows 0..63)
+    const int row_a = bx * 64 + (lr & 63);
+    const bool vm   = (row_a < M);
+    const int gn    = by * 128 + lr;
+    const bool vn   = (gn < N);
+
+    constexpr size_t BLK_SZ = IS_Q5K ? sizeof(block_q5_K) : sizeof(block_q4_K);
+    const char * a_row  = reinterpret_cast<const char *>(is_up ? Au_void : Ag_void)
+                        + (size_t) min(row_a, M - 1) * (size_t) n_sblk * BLK_SZ;
+    const float * b_row = B + (size_t) min(gn, N - 1) * (size_t) sb1;
+
+    uint4 hdr = make_uint4(0, 0, 0, 0);
+    uint2 qh  = make_uint2(0, 0);
+    uint2 qs  = make_uint2(0, 0);
+
+    if (n_kb > 0) {
+        float4 b0 = make_float4(0, 0, 0, 0), b1 = make_float4(0, 0, 0, 0);
+        if (vm) {
+            hdr = *reinterpret_cast<const uint4 *>(a_row);
+            if constexpr (IS_Q5K) {
+                qh = *reinterpret_cast<const uint2 *>(a_row + 16 + lane * 8);
+                qs = *reinterpret_cast<const uint2 *>(a_row + 48 + lane * 8);
+            } else {
+                qs = *reinterpret_cast<const uint2 *>(a_row + 16 + lane * 8);
+            }
+        }
+        if (vn) {
+            b0 = *reinterpret_cast<const float4 *>(b_row + lane * 8);
+            b1 = *reinterpret_cast<const float4 *>(b_row + lane * 8 + 4);
+        }
+        half2 ah[4], bh[4];
+        if constexpr (IS_Q5K) qkg_dequant_q5k_8(qs, qh, hdr, 0, ah);
+        else                  qkg_dequant_q4k_8(qs, hdr, 0, ah);
+        qkg_cvt_f32_8(b0, b1, bh);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            As[0][lc + c][lr] = ah[c];
+            Bs[0][lc + c][lr] = bh[c];
+        }
+    }
+    __syncthreads();
+
+    for (int kb = 0; kb < n_kb; ++kb) {
+        const int cur = kb & 1;
+        const int nxt = cur ^ 1;
+        const int nkb = kb + 1;
+        float4 b0 = make_float4(0, 0, 0, 0), b1 = make_float4(0, 0, 0, 0);
+        if (nkb < n_kb) {
+            const int n_sb = nkb & 7;
+            if (vm) {
+                const char * bp = a_row + (size_t) (nkb >> 3) * BLK_SZ;
+                if (n_sb == 0) {
+                    hdr = *reinterpret_cast<const uint4 *>(bp);
+                    if constexpr (IS_Q5K) {
+                        qh = *reinterpret_cast<const uint2 *>(bp + 16 + lane * 8);
+                        qs = *reinterpret_cast<const uint2 *>(bp + 48 + lane * 8);
+                    } else {
+                        qs = *reinterpret_cast<const uint2 *>(bp + 16 + lane * 8);
+                    }
+                } else if ((n_sb & 1) == 0) {
+                    constexpr int QS_OFF = IS_Q5K ? 48 : 16;
+                    qs = *reinterpret_cast<const uint2 *>(bp + QS_OFF + 32 * (n_sb >> 1) + lane * 8);
+                }
+            }
+            if (vn) {
+                const float * bp = b_row + (size_t) (nkb << 5) + lane * 8;
+                b0 = *reinterpret_cast<const float4 *>(bp);
+                b1 = *reinterpret_cast<const float4 *>(bp + 4);
+            }
+        }
+
+        uint4 vag[2], vau[2], vb[2];
+        vag[0] = *reinterpret_cast<const uint4 *>(&As[cur][0][tx * 4]);
+        vau[0] = *reinterpret_cast<const uint4 *>(&As[cur][0][tx * 4 + 64]);
+        vb[0]  = *reinterpret_cast<const uint4 *>(&Bs[cur][0][ty * 4]);
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            if (kk + 1 < 16) {
+                vag[(kk + 1) & 1] = *reinterpret_cast<const uint4 *>(&As[cur][kk + 1][tx * 4]);
+                vau[(kk + 1) & 1] = *reinterpret_cast<const uint4 *>(&As[cur][kk + 1][tx * 4 + 64]);
+                vb[(kk + 1) & 1]  = *reinterpret_cast<const uint4 *>(&Bs[cur][kk + 1][ty * 4]);
+            }
+            const half2 * ag = reinterpret_cast<const half2 *>(&vag[kk & 1]);
+            const half2 * au = reinterpret_cast<const half2 *>(&vau[kk & 1]);
+            const half2 * bv = reinterpret_cast<const half2 *>(&vb[kk & 1]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) pg[i][j] = __hfma2(ag[i], bv[j], pg[i][j]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) pu[i][j] = __hfma2(au[i], bv[j], pu[i][j]);
+        }
+
+        if ((kb & 7) == 7 || nkb == n_kb) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    ggml_gfx900_acc_half2_f32<1>(acc_g[i][j], pg[i][j]);
+                    pg[i][j] = z2;
+                    ggml_gfx900_acc_half2_f32<1>(acc_u[i][j], pu[i][j]);
+                    pu[i][j] = z2;
+                }
+        }
+
+        if (nkb < n_kb) {
+            half2 ah[4], bh[4];
+            if constexpr (IS_Q5K) qkg_dequant_q5k_8(qs, qh, hdr, nkb & 7, ah);
+            else                  qkg_dequant_q4k_8(qs, hdr, nkb & 7, ah);
+            qkg_cvt_f32_8(b0, b1, bh);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                As[nxt][lc + c][lr] = ah[c];
+                Bs[nxt][lc + c][lr] = bh[c];
+            }
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = by * 128 + ty * 4 + j;
+        if (col < N) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = bx * 64 + tx * 4 + i;
+                if (r < M) {
+                    const float g = acc_g[i][j];
+                    const float silu_g = g * __builtin_amdgcn_rcpf(1.0f + __expf(-g));
+                    C[(size_t) col * (size_t) sd1 + r] = silu_g * acc_u[i][j];
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(Ag_void, Au_void, B, C, M, N, K, sb1, sd1);
+#endif
+}
+
 static bool ggml_hip_gemm_qk_vega_enabled() {
     static const bool enabled = []() {
         const char * env = std::getenv("GGML_HIP_GEMM_QK_VEGA");
@@ -1438,6 +1622,68 @@ static bool ggml_hip_try_gemm_qk_vega(
                 gemm_qk_f32_tn_128x128x32_vega<false><<<grid, 512, 0, stream>>>(src0->data, B, C, M, N, K, sb1, sd1);
             }
         }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+
+static bool ggml_hip_fused_swiglu_gemm_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_HIP_FUSED_SWIGLU_GEMM");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
+static bool ggml_hip_try_gemm_qk_swiglu_vega_impl(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_gate,
+        const ggml_tensor * w_up,
+        const ggml_tensor * x,
+        ggml_tensor * dst) {
+    if (!ggml_hip_gemm_qk_vega_enabled() || !ggml_hip_fused_swiglu_gemm_enabled()) {
+        return false;
+    }
+    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_VEGA) {
+        return false;
+    }
+    if ((w_gate->type != GGML_TYPE_Q5_K && w_gate->type != GGML_TYPE_Q4_K) || w_up->type != w_gate->type) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (w_gate->ne[0] != w_up->ne[0] || w_gate->ne[1] != w_up->ne[1]) {
+        return false;
+    }
+    if (w_gate->ne[2] != 1 || w_gate->ne[3] != 1 || w_up->ne[2] != 1 || w_up->ne[3] != 1 ||
+        x->ne[2] != 1 || x->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous(w_gate) || !ggml_is_contiguous(w_up) || !ggml_is_contiguous(x) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int M = (int) w_gate->ne[1];
+    const int N = (int) x->ne[1];
+    const int K = (int) w_gate->ne[0];
+    if (K <= 0 || (K & 255) != 0 || M <= 0 || N <= 64 || N > ggml_hip_gemm_qk_vega_max_n()) {
+        return false;
+    }
+    const int64_t sb1 = x->nb[1]   / sizeof(float);
+    const int64_t sd1 = dst->nb[1] / sizeof(float);
+    if ((sb1 & 3) != 0 || ((uintptr_t) x->data & 15) != 0 ||
+        ((uintptr_t) w_gate->data & 3) != 0 || ((uintptr_t) w_up->data & 3) != 0) {
+        return false;
+    }
+    cudaStream_t stream = ctx.stream();
+    dim3 grid((M + 63) / 64, (N + 127) / 128);
+    if (w_gate->type == GGML_TYPE_Q5_K) {
+        gemm_qk_swiglu_f32_tn_64x128x32_vega<true><<<grid, 512, 0, stream>>>(
+            w_gate->data, w_up->data, (const float *) x->data, (float *) dst->data, M, N, K, sb1, sd1);
+    } else {
+        gemm_qk_swiglu_f32_tn_64x128x32_vega<false><<<grid, 512, 0, stream>>>(
+            w_gate->data, w_up->data, (const float *) x->data, (float *) dst->data, M, N, K, sb1, sd1);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;

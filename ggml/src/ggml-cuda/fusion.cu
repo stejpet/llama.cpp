@@ -2198,6 +2198,30 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+#if defined(GGML_USE_HIP)
+    if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        const ggml_tensor * n0  = cgraph->nodes[i];
+        const ggml_tensor * n1  = cgraph->nodes[i + 1];
+        ggml_tensor       * glu = cgraph->nodes[i + 2];
+        if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                ggml_get_op_params_i32(glu, 1) == 0 &&
+                glu->src[0] != nullptr && glu->src[1] != nullptr && glu->src[0] != glu->src[1]) {
+            const ggml_tensor * m_gate = glu->src[0];
+            const ggml_tensor * m_up   = glu->src[1];
+            if (((m_gate == n0 && m_up == n1) || (m_gate == n1 && m_up == n0)) &&
+                    m_gate->src[1] == m_up->src[1] &&
+                    !ggml_get_src_scale(m_gate, 0) && !ggml_get_src_scale(m_up, 0)) {
+                int out_idx = i + 2;
+                if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out_idx, 1) &&
+                        ggml_hip_try_gemm_qk_swiglu_vega(*cuda_ctx, m_gate->src[0], m_up->src[0], m_gate->src[1], glu)) {
+                    return 2;
+                }
+            }
+        }
+    }
+#endif
+
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
 
