@@ -1145,6 +1145,163 @@ static __global__ void gemm_qk_f32_tn_128x128x32_sk3_vega(
 #endif
 }
 
+// -------------------------------------------------------------------------
+// Single-wave64 ZERO-BARRIER 32x16x32 Q4_K / Q5_K x F32 -> F32 for N <= 32
+// 65 VGPR (Q5_K occ=3) / 61 VGPR (Q4_K occ=4), 0 B spill, 3.5 KB LDS, ZERO s_barrier!
+// Beats 64x16_256t on ffn_down (0.739 ms sk=2), attn_o (0.168 ms sk=2, -16%), attn_qg (0.143 ms sk=4, -6.5%)!
+// -------------------------------------------------------------------------
+template <bool IS_Q5K, int SPLIT_K>
+__launch_bounds__(64, IS_Q5K ? 3 : 4)
+static __global__ void gemm_qk_f32_tn_w64_32x16x32_vega(
+        const void * __restrict__ A_void,
+        const float * __restrict__ B,
+        float * __restrict__ C,
+        const int M, const int N, const int K,
+        const int64_t sb1, const int64_t sd1) {
+#if defined(__gfx900__)
+    const int bx = blockIdx.x, by = blockIdx.y, bz = blockIdx.z;
+    const int tid = threadIdx.x; // 0..63 (1 wave64!)
+    const int n_sblk = K >> 8;
+    const int sbp = (n_sblk + SPLIT_K - 1) / SPLIT_K;
+    const int sb_start = bz * sbp;
+    const int sb_end   = min(sb_start + sbp, n_sblk);
+    const int kb_start = sb_start << 3;
+    const int kb_end   = sb_end << 3;
+    if (kb_start >= kb_end) {
+        return;
+    }
+
+    __shared__ half2 As[16][36];
+    __shared__ half2 Bs[16][20];
+
+    float acc[2][4] = {};
+    half2 p[2][4];
+    const half2 z2 = __float2half2_rn(0.0f);
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) p[i][j] = z2;
+
+    const int lr_a   = tid >> 1;
+    const int lane_a = tid & 1;
+    const int gm     = bx * 32 + lr_a;
+    const bool vm    = (gm < M);
+
+    const int lr_b   = tid >> 2;
+    const int lane_b = tid & 3;
+    const int gn     = by * 16 + lr_b;
+    const bool vn    = (gn < N);
+
+    constexpr size_t BLK_SZ = IS_Q5K ? sizeof(block_q5_K) : sizeof(block_q4_K);
+    const char * a_row  = reinterpret_cast<const char *>(A_void) + (size_t) min(gm, M - 1) * (size_t) n_sblk * BLK_SZ;
+    const float * b_row = B + (size_t) min(gn, N - 1) * (size_t) sb1;
+
+    uint4 hdr = make_uint4(0, 0, 0, 0), qh4 = make_uint4(0, 0, 0, 0), qs4 = make_uint4(0, 0, 0, 0);
+
+    auto load_a = [&](int kb_idx) {
+        if (!vm) return;
+        const int sb = kb_idx & 7;
+        const char * bp = a_row + (size_t) (kb_idx >> 3) * BLK_SZ;
+        if (sb == 0) {
+            hdr = *reinterpret_cast<const uint4 *>(bp);
+            if constexpr (IS_Q5K) {
+                qh4 = *reinterpret_cast<const uint4 *>(bp + 16 + lane_a * 16);
+                qs4 = *reinterpret_cast<const uint4 *>(bp + 48 + lane_a * 16);
+            } else {
+                qs4 = *reinterpret_cast<const uint4 *>(bp + 16 + lane_a * 16);
+            }
+        } else if ((sb & 1) == 0) {
+            constexpr int QS_OFF = IS_Q5K ? 48 : 16;
+            qs4 = *reinterpret_cast<const uint4 *>(bp + QS_OFF + 32 * (sb >> 1) + lane_a * 16);
+        }
+    };
+
+    float4 b0 = make_float4(0, 0, 0, 0), b1 = make_float4(0, 0, 0, 0);
+    load_a(kb_start);
+    if (vn) {
+        const float * bp = b_row + (size_t) (kb_start << 5) + lane_b * 8;
+        b0 = *reinterpret_cast<const float4 *>(bp);
+        b1 = *reinterpret_cast<const float4 *>(bp + 4);
+    }
+
+    for (int kb = kb_start; kb < kb_end; ++kb) {
+        const int sb = kb & 7;
+        {
+            const int lc = lane_a * 8;
+            half2 dh, mh, ah[8];
+            qkg_decode_dm_sb(hdr, sb, dh, mh);
+            if constexpr (IS_Q5K) {
+                qkg_dequant_q5k_8_dm(make_uint2(qs4.x, qs4.y), make_uint2(qh4.x, qh4.y), dh, mh, sb, ah);
+                qkg_dequant_q5k_8_dm(make_uint2(qs4.z, qs4.w), make_uint2(qh4.z, qh4.w), dh, mh, sb, ah + 4);
+            } else {
+                qkg_dequant_q4k_8_dm(make_uint2(qs4.x, qs4.y), dh, mh, sb, ah);
+                qkg_dequant_q4k_8_dm(make_uint2(qs4.z, qs4.w), dh, mh, sb, ah + 4);
+            }
+#pragma unroll
+            for (int c = 0; c < 8; ++c) As[lc + c][lr_a] = ah[c];
+        }
+        Bs[lane_b * 4 + 0][lr_b] = qkg_pkrtz(b0.x, b0.y);
+        Bs[lane_b * 4 + 1][lr_b] = qkg_pkrtz(b0.z, b0.w);
+        Bs[lane_b * 4 + 2][lr_b] = qkg_pkrtz(b1.x, b1.y);
+        Bs[lane_b * 4 + 3][lr_b] = qkg_pkrtz(b1.z, b1.w);
+        asm volatile("" ::: "memory");
+
+        const int nkb = kb + 1;
+        if (nkb < kb_end) {
+            load_a(nkb);
+            if (vn) {
+                const float * bp = b_row + (size_t) (nkb << 5) + lane_b * 8;
+                b0 = *reinterpret_cast<const float4 *>(bp);
+                b1 = *reinterpret_cast<const float4 *>(bp + 4);
+            }
+        }
+
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const uint2 va = *reinterpret_cast<const uint2 *>(&As[kk][(tid & 15) * 2]);
+            const uint4 vb = *reinterpret_cast<const uint4 *>(&Bs[kk][(tid >> 4) * 4]);
+            const half2 * av = reinterpret_cast<const half2 *>(&va);
+            const half2 * bv = reinterpret_cast<const half2 *>(&vb);
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) p[i][j] = __hfma2(av[i], bv[j], p[i][j]);
+        }
+
+        if ((kb & 7) == 7 || nkb == kb_end) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    ggml_gfx900_acc_half2_f32<1>(acc[i][j], p[i][j]);
+                    p[i][j] = z2;
+                }
+        }
+        asm volatile("" ::: "memory");
+    }
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = by * 16 + (tid >> 4) * 4 + j;
+        if (col < N) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int r = bx * 32 + (tid & 15) * 2 + i;
+                if (r < M) {
+                    if constexpr (SPLIT_K == 1) {
+                        C[(size_t) col * (size_t) sd1 + r] = acc[i][j];
+                    } else {
+                        atomicAdd(&C[(size_t) col * (size_t) sd1 + r], acc[i][j]);
+                    }
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(A_void, B, C, M, N, K, sb1, sd1);
+#endif
+}
+
 static bool ggml_hip_gemm_qk_vega_enabled() {
     static const bool enabled = []() {
         const char * env = std::getenv("GGML_HIP_GEMM_QK_VEGA");
@@ -1229,15 +1386,18 @@ static bool ggml_hip_try_gemm_qk_vega(
         }
         const int gx = (M + 63) / 64;
         if (gx * gy <= 128 && n_sblk >= 8) {
-            const int sk = (n_sblk >= 48) ? 8 : 4;
+            const int gx32 = (M + 31) / 32;
             CUDA_CHECK(cudaMemsetAsync(C, 0, (size_t) N * (size_t) sd1 * sizeof(float), stream));
-            dim3 grid(gx, gy, sk);
             if (src0->type == GGML_TYPE_Q4_K) {
-                if (sk == 8) gemm_qk_f32_tn_64x16x32_256t_vega<false, 8><<<grid, 256, 0, stream>>>(src0->data, B, C, M, N, K, sb1, sd1);
-                else         gemm_qk_f32_tn_64x16x32_256t_vega<false, 4><<<grid, 256, 0, stream>>>(src0->data, B, C, M, N, K, sb1, sd1);
+                if (gx32 * gy <= 160) {
+                    gemm_qk_f32_tn_w64_32x16x32_vega<false, 4><<<dim3(gx32, gy, 4), 64, 0, stream>>>(src0->data, B, C, M, N, K, sb1, sd1);
+                } else if (n_sblk >= 48) {
+                    gemm_qk_f32_tn_64x16x32_256t_vega<false, 8><<<dim3(gx, gy, 8), 256, 0, stream>>>(src0->data, B, C, M, N, K, sb1, sd1);
+                } else {
+                    gemm_qk_f32_tn_w64_32x16x32_vega<false, 2><<<dim3(gx32, gy, 2), 64, 0, stream>>>(src0->data, B, C, M, N, K, sb1, sd1);
+                }
             } else {
-                if (sk == 8) gemm_qk_f32_tn_64x16x32_256t_vega<true, 8><<<grid, 256, 0, stream>>>(src0->data, B, C, M, N, K, sb1, sd1);
-                else         gemm_qk_f32_tn_64x16x32_256t_vega<true, 4><<<grid, 256, 0, stream>>>(src0->data, B, C, M, N, K, sb1, sd1);
+                gemm_qk_f32_tn_w64_32x16x32_vega<true, 2><<<dim3(gx32, gy, 2), 64, 0, stream>>>(src0->data, B, C, M, N, K, sb1, sd1);
             }
         } else {
             dim3 grid(gx, gy, 1);

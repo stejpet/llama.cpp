@@ -11,6 +11,7 @@
 #include "mmvq.cuh"
 #include "mm-small-k.cuh"
 #include "gemm-qk-vega.cuh"
+#include "gemm-bf16-vega.cuh"
 
 #include <cctype>
 #include <cstdlib>
@@ -645,6 +646,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 #if defined(GGML_USE_HIP)
     if (ne11 >= 5 && ggml_hip_try_gemm_qk_vega(ctx, src0, src1, dst)) {
+        return false;
+    }
+    if (ne11 >= 5 && !scale_fold && ggml_hip_try_gemm_bf16_vega(ctx, src0, src1, dst)) {
         return false;
     }
 #endif
