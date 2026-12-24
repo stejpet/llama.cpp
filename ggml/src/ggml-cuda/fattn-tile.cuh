@@ -212,8 +212,12 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 128, 128,  4, 128, 2,  64, 128)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 128, 128,  8, 256, 2,  64, 128)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 128, 128, 16, 256, 2,  64, 128)
-    GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 128, 128, 32, 256, 2,  64,  64)
-    GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 128, 128, 64, 256, 2,  64,  32)
+    // gfx900: occ=2 on nthreads=256 caps VGPRs at 128 and spills 2308 B/thread on ncols=64 Q8_0!
+    // Use occ=1 so DKQ=128 ncols=32/64 compile with 0 scratch spills.
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 128, 128, 32, 256, 1,  64,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 128, 128, 64, 256, 1,  64,  32)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0, 128, 128, 32, 256, 1,  64,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0, 128, 128, 64, 256, 1,  64,  32)
 
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 192, 128,  2, 256, 2, 128,  64)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16, F16, 192, 128,  4, 256, 2,  64,  64)
@@ -479,6 +483,13 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
 
 #ifdef FAST_FP16_AVAILABLE
     static_assert((nbatch_K/2) % cpy_ne == 0, "bad nbatch_K");
+#if defined(__gfx900__) && !defined(V_DOT2_F32_F16_AVAILABLE)
+    half2 KQ_h2[nbatch_fa/(np*warp_size) * cpw];
+#pragma unroll
+    for (int idx = 0; idx < nbatch_fa/(np*warp_size) * cpw; ++idx) {
+        KQ_h2[idx] = make_half2(0.0f, 0.0f);
+    }
+#endif
 #pragma unroll
     for (int k_KQ_1 = 0; k_KQ_1 < nbatch_K/2; k_KQ_1 += cpy_ne) {
         __align__(16) half2 K_k[nbatch_fa/(np*warp_size)][cpy_ne];
@@ -516,13 +527,26 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
 #pragma unroll
             for (int jc0 = 0; jc0 < cpw; ++jc0) {
+#if defined(__gfx900__) && defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
+#pragma unroll
+                for (int k = 0; k < cpy_ne; ++k) {
+                    KQ_h2[i_KQ_0/(np*warp_size)*cpw + jc0] = __hfma2(K_k[i_KQ_0/(np*warp_size)][k], Q_k[jc0][k], KQ_h2[i_KQ_0/(np*warp_size)*cpw + jc0]);
+                }
+#else
 #pragma unroll
                 for (int k = 0; k < cpy_ne; ++k) {
                     ggml_cuda_mad(KQ_acc[i_KQ_0/(np*warp_size)*cpw + jc0], K_k[i_KQ_0/(np*warp_size)][k], Q_k[jc0][k]);
                 }
+#endif
             }
         }
     }
+#if defined(__gfx900__) && defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
+#pragma unroll
+    for (int idx = 0; idx < nbatch_fa/(np*warp_size) * cpw; ++idx) {
+        ggml_gfx900_acc_half2_f32<4>(KQ_acc[idx], KQ_h2[idx]);
+    }
+#endif
 
     if (k_KQ_0 + nbatch_K < DKQ) {
         __syncthreads(); // Sync not needed on last iteration.
@@ -602,11 +626,11 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
             const int i_KQ = i_KQ_0 + (threadIdx.y % np)*warp_size + threadIdx.x;
 
-#if defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
+#if defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE) && !defined(__gfx900__)
             // Without the v_dot2_f32_f16 instruction there is a higher risk of numerical overflow in the KQ calculation.
             // Therefore, scale down Q values and apply the inverse scale the FP32 KQ values afterwards again.
             KQ_acc[i_KQ_0/(np*warp_size)*cpw + jc0] *= 4.0f;
-#endif // defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
+#endif // defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE) && !defined(__gfx900__)
 
             if (use_logit_softcap) {
                 KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] = logit_softcap * tanhf(KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0]);

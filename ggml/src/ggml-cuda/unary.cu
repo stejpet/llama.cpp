@@ -51,7 +51,11 @@ static __device__ __forceinline__ float op_relu(float x) {
 }
 
 static __device__ __forceinline__ float op_sigmoid(float x) {
+#if defined(__gfx900__)
+    return __builtin_amdgcn_rcpf(1.0f + __expf(-x));
+#else
     return 1.0f / (1.0f + expf(-x));
+#endif
 }
 
 static __device__ __forceinline__ float op_hardsigmoid(float x) {

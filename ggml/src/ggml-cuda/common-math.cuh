@@ -82,9 +82,36 @@ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const float2 v
 #define V_DOT2_F32_F16_AVAILABLE
 #endif // defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4) || defined(__gfx906__) || defined(CDNA))
 
+#if defined(GGML_USE_HIP) && defined(__gfx900__) && defined(FAST_FP16_AVAILABLE)
+template <int scale_int = 1>
+static __device__ __forceinline__ void ggml_gfx900_acc_half2_f32(float & acc, const half2 h) {
+    uint32_t hu;
+    memcpy(&hu, &h, sizeof(hu));
+    if constexpr (scale_int == 4) {
+        asm volatile(
+            "v_mad_mix_f32 %0, %1, 4.0, %0 op_sel:[0,0,0] op_sel_hi:[1,0,0]\n\t"
+            "v_mad_mix_f32 %0, %1, 4.0, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]"
+            : "+v"(acc) : "v"(hu));
+    } else {
+        asm volatile(
+            "v_mad_mix_f32 %0, %1, 1.0, %0 op_sel:[0,0,0] op_sel_hi:[1,0,0]\n\t"
+            "v_mad_mix_f32 %0, %1, 1.0, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]"
+            : "+v"(acc) : "v"(hu));
+    }
+}
+#endif
+
 static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const half2 v, const half2 u) {
 #ifdef V_DOT2_F32_F16_AVAILABLE
     asm volatile("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(acc) : "v"(v), "v"(u));
+#elif defined(GGML_USE_HIP) && defined(__gfx900__) && defined(FAST_FP16_AVAILABLE)
+    uint32_t vu, uu;
+    memcpy(&vu, &v, sizeof(vu));
+    memcpy(&uu, &u, sizeof(uu));
+    asm volatile(
+        "v_mad_mix_f32 %0, %1, %2, %0 op_sel:[0,0,0] op_sel_hi:[1,1,0]\n\t"
+        "v_mad_mix_f32 %0, %1, %2, %0 op_sel:[1,1,0] op_sel_hi:[1,1,0]"
+        : "+v"(acc) : "v"(vu), "v"(uu));
 #else
 #ifdef FAST_FP16_AVAILABLE
     const float2 tmp = __half22float2(v*u);

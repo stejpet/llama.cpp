@@ -205,7 +205,11 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                     }
                 }
                 tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+                #if defined(__gfx900__)
+                const float scale = __builtin_amdgcn_rsqf(tmp * __builtin_amdgcn_rcpf((float) ncols) + eps);
+#else
                 const float scale = rsqrtf(tmp / ncols + eps);
+#endif
 
 #pragma unroll
                 for (int k = 0; k < vpt; k++) {

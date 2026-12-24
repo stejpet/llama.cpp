@@ -338,15 +338,140 @@ static void dequantize_row_q4_1_cuda(const void * vx, dst_t * y, const int64_t k
     dequantize_block_q4_1<<<nb, 32, 0, stream>>>(vx, y, nb32);
 }
 
+#if defined(GGML_USE_HIP)
+static bool ggml_hip_dequant_k_fast_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_HIP_DEQUANT_K_FAST");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
+__launch_bounds__(256, 4)
+static __global__ void dequantize_block_q5_K_f16_gfx900(const block_q5_K * __restrict__ x, half * __restrict__ yy, const int nb) {
+    const int tid_in_blk = threadIdx.x & 31;
+    const int blk_in_wg  = threadIdx.x >> 5;
+    const int il = tid_in_blk >> 3;
+    const int ir = tid_in_blk & 7;
+    const int is = il << 1;
+    const int shift_lo = 2 * il;
+    const int shift_hi = 2 * il + 1;
+
+    const int stride = gridDim.x * 8;
+    for (int ib = blockIdx.x * 8 + blk_in_wg; ib < nb; ib += stride) {
+        const block_q5_K * b = x + ib;
+        const float2 dm = __half22float2(b->dm);
+        const uint32_t * sc32 = (const uint32_t *) b->scales;
+        const uint32_t w0 = sc32[0], w1 = sc32[1], w2 = sc32[2];
+        uint32_t sc1, m1_u, sc2, m2_u;
+        if (il < 2) {
+            const int sh0 = is * 8, sh1 = (is + 1) * 8;
+            sc1 = (w0 >> sh0) & 63u; m1_u = (w1 >> sh0) & 63u;
+            sc2 = (w0 >> sh1) & 63u; m2_u = (w1 >> sh1) & 63u;
+        } else {
+            const int sh0 = (is - 4) * 8, sh1 = (is - 3) * 8;
+            sc1  = ((w2 >> sh0) & 0xFu) | (((w0 >> sh0) >> 6 & 3u) << 4);
+            m1_u = ((w2 >> (sh0 + 4)) & 0xFu) | (((w1 >> sh0) >> 6 & 3u) << 4);
+            sc2  = ((w2 >> sh1) & 0xFu) | (((w0 >> sh1) >> 6 & 3u) << 4);
+            m2_u = ((w2 >> (sh1 + 4)) & 0xFu) | (((w1 >> sh1) >> 6 & 3u) << 4);
+        }
+        const float d1 = dm.x * (float) sc1, m1 = -dm.y * (float) m1_u;
+        const float d2 = dm.x * (float) sc2, m2 = -dm.y * (float) m2_u;
+        const uint32_t ql4 = ((const uint32_t *)(b->qs + 32 * il))[ir];
+        const uint32_t qh4 = ((const uint32_t *)(b->qh))[ir];
+        const uint32_t q_lo = (ql4 & 0x0F0F0F0Fu) | (((qh4 >> shift_lo) & 0x01010101u) << 4);
+        const uint32_t q_hi = ((ql4 >> 4) & 0x0F0F0F0Fu) | (((qh4 >> shift_hi) & 0x01010101u) << 4);
+
+        const half2 lo01 = __float22half2_rn(make_float2(fmaf(d1, (float)((q_lo >>  0) & 0xFFu), m1), fmaf(d1, (float)((q_lo >>  8) & 0xFFu), m1)));
+        const half2 lo23 = __float22half2_rn(make_float2(fmaf(d1, (float)((q_lo >> 16) & 0xFFu), m1), fmaf(d1, (float)((q_lo >> 24) & 0xFFu), m1)));
+        const half2 hi01 = __float22half2_rn(make_float2(fmaf(d2, (float)((q_hi >>  0) & 0xFFu), m2), fmaf(d2, (float)((q_hi >>  8) & 0xFFu), m2)));
+        const half2 hi23 = __float22half2_rn(make_float2(fmaf(d2, (float)((q_hi >> 16) & 0xFFu), m2), fmaf(d2, (float)((q_hi >> 24) & 0xFFu), m2)));
+
+        uint2 out_lo, out_hi;
+        memcpy(&out_lo.x, &lo01, 4); memcpy(&out_lo.y, &lo23, 4);
+        memcpy(&out_hi.x, &hi01, 4); memcpy(&out_hi.y, &hi23, 4);
+        uint2 * y_lo = (uint2 *)(yy + (int64_t) ib * QK_K + 64 * il + 4 * ir);
+        y_lo[0] = out_lo;
+        y_lo[8] = out_hi;
+    }
+}
+
+__launch_bounds__(256, 4)
+static __global__ void dequantize_block_q4_K_f16_gfx900(const block_q4_K * __restrict__ x, half * __restrict__ yy, const int nb) {
+    const int tid_in_blk = threadIdx.x & 31;
+    const int blk_in_wg  = threadIdx.x >> 5;
+    const int il = tid_in_blk >> 3;
+    const int ir = tid_in_blk & 7;
+    const int is = il << 1;
+
+    const int stride = gridDim.x * 8;
+    for (int ib = blockIdx.x * 8 + blk_in_wg; ib < nb; ib += stride) {
+        const block_q4_K * b = x + ib;
+        const float2 dm = __half22float2(b->dm);
+        const uint32_t * sc32 = (const uint32_t *) b->scales;
+        const uint32_t w0 = sc32[0], w1 = sc32[1], w2 = sc32[2];
+        uint32_t sc1, m1_u, sc2, m2_u;
+        if (il < 2) {
+            const int sh0 = is * 8, sh1 = (is + 1) * 8;
+            sc1 = (w0 >> sh0) & 63u; m1_u = (w1 >> sh0) & 63u;
+            sc2 = (w0 >> sh1) & 63u; m2_u = (w1 >> sh1) & 63u;
+        } else {
+            const int sh0 = (is - 4) * 8, sh1 = (is - 3) * 8;
+            sc1  = ((w2 >> sh0) & 0xFu) | (((w0 >> sh0) >> 6 & 3u) << 4);
+            m1_u = ((w2 >> (sh0 + 4)) & 0xFu) | (((w1 >> sh0) >> 6 & 3u) << 4);
+            sc2  = ((w2 >> sh1) & 0xFu) | (((w0 >> sh1) >> 6 & 3u) << 4);
+            m2_u = ((w2 >> (sh1 + 4)) & 0xFu) | (((w1 >> sh1) >> 6 & 3u) << 4);
+        }
+        const float d1 = dm.x * (float) sc1, m1 = -dm.y * (float) m1_u;
+        const float d2 = dm.x * (float) sc2, m2 = -dm.y * (float) m2_u;
+        const uint32_t q4 = ((const uint32_t *)(b->qs + 32 * il))[ir];
+
+        const half2 lo01 = __float22half2_rn(make_float2(fmaf(d1, (float)((q4 >>  0) & 0xFu), m1), fmaf(d1, (float)((q4 >>  8) & 0xFu), m1)));
+        const half2 lo23 = __float22half2_rn(make_float2(fmaf(d1, (float)((q4 >> 16) & 0xFu), m1), fmaf(d1, (float)((q4 >> 24) & 0xFu), m1)));
+        const half2 hi01 = __float22half2_rn(make_float2(fmaf(d2, (float)((q4 >>  4) & 0xFu), m2), fmaf(d2, (float)((q4 >> 12) & 0xFu), m2)));
+        const half2 hi23 = __float22half2_rn(make_float2(fmaf(d2, (float)((q4 >> 20) & 0xFu), m2), fmaf(d2, (float)((q4 >> 28) & 0xFu), m2)));
+
+        uint2 out_lo, out_hi;
+        memcpy(&out_lo.x, &lo01, 4); memcpy(&out_lo.y, &lo23, 4);
+        memcpy(&out_hi.x, &hi01, 4); memcpy(&out_hi.y, &hi23, 4);
+        uint2 * y_lo = (uint2 *)(yy + (int64_t) ib * QK_K + 64 * il + 4 * ir);
+        y_lo[0] = out_lo;
+        y_lo[8] = out_hi;
+    }
+}
+#endif
+
 template<typename dst_t>
 static void dequantize_row_q4_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
+#if defined(GGML_USE_HIP)
+    if constexpr (std::is_same_v<dst_t, half>) {
+        if (ggml_hip_dequant_k_fast_enabled() && nb >= 64 &&
+            ((uintptr_t) vx & 3) == 0 && ((uintptr_t) y & 7) == 0 &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VEGA) {
+            const int nblocks = std::min((nb + 7) / 8, 256);
+            dequantize_block_q4_K_f16_gfx900<<<nblocks, 256, 0, stream>>>((const block_q4_K *) vx, y, nb);
+            return;
+        }
+    }
+#endif
     dequantize_block_q4_K<<<nb, 32, 0, stream>>>(vx, y);
 }
 
 template<typename dst_t>
 static void dequantize_row_q5_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
+#if defined(GGML_USE_HIP)
+    if constexpr (std::is_same_v<dst_t, half>) {
+        if (ggml_hip_dequant_k_fast_enabled() && nb >= 64 &&
+            ((uintptr_t) vx & 3) == 0 && ((uintptr_t) y & 7) == 0 &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VEGA) {
+            const int nblocks = std::min((nb + 7) / 8, 256);
+            dequantize_block_q5_K_f16_gfx900<<<nblocks, 256, 0, stream>>>((const block_q5_K *) vx, y, nb);
+            return;
+        }
+    }
+#endif
     dequantize_block_q5_K<<<nb, 64, 0, stream>>>(vx, y);
 }
 
@@ -488,21 +613,30 @@ template <typename T> struct alignas(sizeof(T)*4) cvt_vec4 { T v[4]; };
 template <typename src_t, typename dst_t>
 static __global__ void convert_unary_cont_vec4(
         const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t k4) {
-    const int64_t i = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x; i < k4; i += stride) {
+        const cvt_vec4<src_t> xv = ((const cvt_vec4<src_t> *) vx)[i];
 
-    if (i >= k4) {
-        return;
-    }
+#if defined(__gfx900__)
+        if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, half>) {
+            const auto h01 = __builtin_amdgcn_cvt_pkrtz(xv.v[0], xv.v[1]);
+            const auto h23 = __builtin_amdgcn_cvt_pkrtz(xv.v[2], xv.v[3]);
+            uint2 out2;
+            memcpy(&out2.x, &h01, 4);
+            memcpy(&out2.y, &h23, 4);
+            reinterpret_cast<uint2 *>(y)[i] = out2;
+            continue;
+        }
+#endif
 
-    const cvt_vec4<src_t> xv = ((const cvt_vec4<src_t> *) vx)[i];
-
-    cvt_vec4<dst_t> yv;
+        cvt_vec4<dst_t> yv;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        yv.v[j] = ggml_cuda_cast<dst_t>(xv.v[j]);
-    }
+        for (int j = 0; j < 4; ++j) {
+            yv.v[j] = ggml_cuda_cast<dst_t>(xv.v[j]);
+        }
 
-    ((cvt_vec4<dst_t> *) y)[i] = yv;
+        ((cvt_vec4<dst_t> *) y)[i] = yv;
+    }
 }
 
 template <typename src_t, typename dst_t>
@@ -522,7 +656,12 @@ static void convert_unary_cont_cuda(const void * vx, dst_t * y, const int64_t k,
         (uintptr_t) vx % alignof(cvt_vec4<src_t>) == 0 &&
         (uintptr_t) y  % alignof(cvt_vec4<dst_t>) == 0) {
         const int64_t k4 = k/4;
-        const int64_t num_blocks = (k4 + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE;
+        int64_t num_blocks = (k4 + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE;
+#if defined(GGML_USE_HIP)
+        if (num_blocks > 256) {
+            num_blocks = 256;
+        }
+#endif
         convert_unary_cont_vec4<src_t, dst_t><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(vx, y, k4);
         return;
     }

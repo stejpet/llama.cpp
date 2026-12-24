@@ -46,7 +46,11 @@ struct fattn_bias_indexed {
 
 // ggml-cpu returns zero for the 0/0 of a fully masked query.
 static __device__ __forceinline__ float fattn_normalize(float value, float rowsum) {
+#if defined(__gfx900__)
+    return value == 0.0f && rowsum == 0.0f ? 0.0f : value * __builtin_amdgcn_rcpf(rowsum);
+#else
     return value == 0.0f && rowsum == 0.0f ? 0.0f : value/rowsum;
+#endif
 }
 
 using fattn_kernel_t = void (*)(
@@ -403,16 +407,34 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
     const int     iqs = i0 % QK8_0;
 
     static_assert(ne % 2 == 0, "bad ne");
-    int8_t qs[ne];
+    __align__(4) int8_t qs[ne];
     ggml_cuda_memcpy_1<ne, 2>(qs, x[ib].qs + iqs);
 
     if constexpr (std::is_same<T, half>::value) {
 #ifdef FP16_AVAILABLE
         const half2 d = __half2half2(x[ib].d);
-
+#if defined(__gfx900__)
+        if constexpr (ne % 4 == 0) {
+            const uint32_t * qs32 = (const uint32_t *) qs;
+            const half2 neg_1152 = make_half2(-1152.0f, -1152.0f);
 #pragma unroll
-        for (int l0 = 0; l0 < ne; l0 += 2) {
-            ((half2 *) dst)[l0/2] = d * make_half2(qs[l0 + 0], qs[l0 + 1]);
+            for (int l0 = 0; l0 < ne / 4; ++l0) {
+                const uint32_t u4 = qs32[l0] ^ 0x80808080u;
+                const uint32_t h0_bits = __builtin_amdgcn_perm(0x64646464u, u4, 0x04010400u);
+                const uint32_t h1_bits = __builtin_amdgcn_perm(0x64646464u, u4, 0x04030402u);
+                half2 h0, h1;
+                memcpy(&h0, &h0_bits, sizeof(half2));
+                memcpy(&h1, &h1_bits, sizeof(half2));
+                ((half2 *) dst)[2*l0 + 0] = __hmul2(__hadd2(h0, neg_1152), d);
+                ((half2 *) dst)[2*l0 + 1] = __hmul2(__hadd2(h1, neg_1152), d);
+            }
+        } else
+#endif
+        {
+#pragma unroll
+            for (int l0 = 0; l0 < ne; l0 += 2) {
+                ((half2 *) dst)[l0/2] = d * make_half2(qs[l0 + 0], qs[l0 + 1]);
+            }
         }
 #else
         NO_DEVICE_CODE;

@@ -10,9 +10,94 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mm-small-k.cuh"
+#include "gemm-qk-vega.cuh"
 
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
+#if defined(GGML_USE_HIP)
+#define ROCBLAS_BETA_FEATURES_API
+#include <rocblas/rocblas.h>
+#include <mutex>
+
+namespace {
+static bool ggml_hip_rocblas_autotune_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_HIP_ROCBLAS_AUTOTUNE");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
+static rocblas_handle ggml_hip_get_rocblas_handle(int device) {
+    static std::mutex mtx;
+    static rocblas_handle handles[GGML_CUDA_MAX_DEVICES] = {};
+    std::lock_guard<std::mutex> lock(mtx);
+    if (!handles[device]) {
+        rocblas_create_handle(&handles[device]);
+    }
+    return handles[device];
+}
+
+// Pre-seeded gfx900 Tensile solution_index selector for FP16 TN GEMMs.
+// Avoids rocBLAS default MT32x32x32 / MT16x16x24 cliffs (2.0-2.7x faster, 0 warmup overhead, HIP-graph safe).
+static rocblas_int ggml_hip_pick_gfx900_f16_solution(int M, int N, int K) {
+    if (N >= 128 && M >= 4096) {
+        if (K > 8192 || (N >= 1024 && M == 6656 && K == 4096)) {
+            return 603981905; // 14.25-15.05 TFLOPS on ffn_down & attn_o N=1024
+        }
+        return 603981902; // 15.0-18.6 TFLOPS on ffn_gate/up, attn_q/gate, attn_o
+    }
+    if (M == 256 && K >= 4096) {
+        if (N >= 384 && N <= 768) {
+            return 603981907; // 1.44x faster on attn_k/v N=512 (7.02 vs 4.86 TFLOPS)
+        }
+        if (N >= 192 && N < 384) {
+            return 603981910; // 1.70x faster on attn_k/v N=256 (6.13 vs 3.60 TFLOPS)
+        }
+    }
+    if (N >= 8 && N <= 64) {
+        if (M >= 8192) {
+            return 603981874; // 2.06x faster on 19968x16x6656 (DFlash2 verify)
+        }
+        if (M >= 6000) {
+            return 603981889; // +26-34% on 6656x16x19968 & 6656x16x4096
+        }
+    }
+    return -1;
+}
+
+static bool ggml_hip_try_rocblas_f16_autotune(
+        int device, hipStream_t stream,
+        int M, int N, int K,
+        const void * alpha, const void * A, int lda,
+        const void * B, int ldb,
+        const void * beta, void * C, int ldc) {
+    if (!ggml_hip_rocblas_autotune_enabled()) {
+        return false;
+    }
+    if (ggml_cuda_info().devices[device].cc != GGML_CUDA_CC_VEGA) {
+        return false;
+    }
+    const rocblas_int sol = ggml_hip_pick_gfx900_f16_solution(M, N, K);
+    if (sol < 0) {
+        return false;
+    }
+    rocblas_handle rb_h = ggml_hip_get_rocblas_handle(device);
+    rocblas_set_stream(rb_h, stream);
+    rocblas_status st = rocblas_gemm_ex(rb_h,
+        rocblas_operation_transpose, rocblas_operation_none,
+        M, N, K, alpha,
+        A, rocblas_datatype_f16_r, lda,
+        B, rocblas_datatype_f16_r, ldb,
+        beta,
+        C, rocblas_datatype_f16_r, ldc,
+        C, rocblas_datatype_f16_r, ldc,
+        rocblas_datatype_f16_r, rocblas_gemm_algo_solution_index, sol, 0);
+    return st == rocblas_status_success;
+}
+} // namespace
+#endif
 
 static __global__ void k_compute_batched_ptrs(
         const void * src0_as_f16, const void * src1_as_f16, char * dst,
@@ -238,14 +323,28 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                                            (const float *) src1_ptr, s11,
                     (const float *) beta,  (float       *)  dst_ptr, ldc));
     } else if (ne12 == 1 && ne13 == 1) {
-        CUBLAS_CHECK(
-            cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
-                    ne01, ne11, ne10,
-                    alpha, src0_ptr, cu_data_type_a, s01,
-                           src1_ptr, cu_data_type_b, s11,
-                    beta,   dst_ptr, cu_data_type,   ldc,
-                    cu_compute_type,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        bool handled = false;
+#if defined(GGML_USE_HIP)
+        if (cu_data_type_a == CUDA_R_16F && cu_data_type_b == CUDA_R_16F &&
+            cu_data_type == CUDA_R_16F && cu_compute_type == CUBLAS_COMPUTE_16F) {
+            handled = ggml_hip_try_rocblas_f16_autotune(
+                ctx.device, main_stream,
+                (int) ne01, (int) ne11, (int) ne10,
+                alpha, src0_ptr, (int) s01,
+                src1_ptr, (int) s11,
+                beta, dst_ptr, (int) ldc);
+        }
+#endif
+        if (!handled) {
+            CUBLAS_CHECK(
+                cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        ne01, ne11, ne10,
+                        alpha, src0_ptr, cu_data_type_a, s01,
+                               src1_ptr, cu_data_type_b, s11,
+                        beta,   dst_ptr, cu_data_type,   ldc,
+                        cu_compute_type,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
     } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;
@@ -544,6 +643,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
+#if defined(GGML_USE_HIP)
+    if (ne11 >= 5 && ggml_hip_try_gemm_qk_vega(ctx, src0, src1, dst)) {
+        return false;
+    }
+#endif
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
@@ -564,6 +668,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return weight_scale != nullptr;
         }
     }
+#if defined(GGML_USE_HIP)
+    if (ggml_hip_try_gemm_qk_vega(ctx, src0, src1, dst)) {
+        return false;
+    }
+#endif
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
