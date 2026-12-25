@@ -466,6 +466,15 @@ static __global__ void moe_mmq_zero_skipped_f32(
     }
 }
 
+#if defined(GGML_USE_HIP)
+bool ggml_hip_moe_q6k_gu_swiglu_enabled();
+void ggml_hip_launch_moe_q6k_gu_swiglu_q8_1(
+        const void * x_up, const void * x_gate, const int * y_in,
+        const ggml_cuda_mm_id_tile_spec * tile_spec, void * y_out,
+        const int nrows_x, const int stride_row_x, const int ncols_y,
+        const int n_kb, const int soa_n_blks_exp, const int ntj, cudaStream_t stream);
+#endif
+
 bool ggml_cuda_mul_mat_id_moe_mmq_fused(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * up,
@@ -617,7 +626,7 @@ bool ggml_cuda_mul_mat_id_moe_mmq_fused(
     const size_t ts_src0 = ggml_type_size(w_up->type);
     const ggml_cuda_mm_fusion_args_device fusion_device{};
 
-    auto launch_mmq_one = [&](const ggml_tensor * w, ggml_tensor * out, int64_t ne10_pad, int64_t ne11_orig) {
+    auto launch_mmq_one = [&](const ggml_tensor * w, ggml_tensor * out, int64_t ne10_pad, int64_t ne11_orig, const int * y_ptr) {
         const int64_t s01 = w->nb[1] / ts_src0;
         const int64_t s02 = w->nb[2] / ts_src0;
         const int64_t s03 = w->nb[3] / ts_src0;
@@ -631,7 +640,7 @@ bool ggml_cuda_mul_mat_id_moe_mmq_fused(
         x_is_soa = (w->type == GGML_TYPE_Q6_K) && ggml_hip_is_q6k_soa(w->data);
 #endif
         const mmq_args args = {
-            (const char *) w->data, w->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(),
+            (const char *) w->data, w->type, y_ptr, ids_dst.get(), tile_spec.get(),
             out->data, out->type, nullptr,
             w->ne[0], w->ne[1], ne_get_rows, s01, ne_get_rows, s1,
             ne02, 1, s02, s12, s2,
@@ -640,9 +649,51 @@ bool ggml_cuda_mul_mat_id_moe_mmq_fused(
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_up);
     };
 
+#if defined(GGML_USE_HIP)
+    const bool use_q6k_gu_swiglu =
+        ggml_hip_moe_q6k_gu_swiglu_enabled() &&
+        cc == GGML_CUDA_CC_VEGA &&
+        J_best == 16 &&
+        w_up->type == GGML_TYPE_Q6_K &&
+        w_gate->type == GGML_TYPE_Q6_K &&
+        w_down->type == GGML_TYPE_Q6_K &&
+        !fb_up && !fb_down &&
+        ggml_hip_is_q6k_soa(w_up->data) &&
+        ggml_hip_is_q6k_soa(w_gate->data) &&
+        (w_up->ne[1] % 128) == 0 &&
+        w_up->ne[1] == ne10_down_pad &&
+        w_up->ne[1] == w_gate->ne[1] &&
+        w_up->ne[0] == w_gate->ne[0] &&
+        (w_up->ne[0] % QK_K) == 0 &&
+        w_up->nb[1] == w_gate->nb[1] &&
+        w_up->nb[2] == w_gate->nb[2];
+    if (use_q6k_gu_swiglu) {
+        ggml_cuda_pool_alloc<char> src1_q8_1_down(ctx.pool(), nbytes_down);
+        const int s01_gu = (int) (w_up->nb[1] / ts_src0);
+        const int s02_gu = (int) (w_up->nb[2] / ts_src0);
+        const int n_kb   = (int) (w_up->ne[0] / QK_K);
+        ggml_hip_launch_moe_q6k_gu_swiglu_q8_1(
+            w_up->data, w_gate->data, (const int *) src1_q8_1.get(), tile_spec.get(),
+            src1_q8_1_down.get(), (int) w_up->ne[1], s01_gu, (int) ne_get_rows,
+            n_kb, s02_gu, ntj, stream);
+        CUDA_CHECK(cudaGetLastError());
+
+        if (down_overlaps_gu && ggml_backend_buffer_is_host(w_down->buffer)) {
+            const int64_t bx = std::min<int64_t>(ne12, 64);
+            moe_mmq_zero_skipped_f32<<<bx, 64, 0, stream>>>(
+                (const int32_t *) ids->data, (float *) down->data, ne12, n_expert_used, si1,
+                down->ne[0], down->nb[1] / sizeof(float), down->nb[2] / sizeof(float));
+            CUDA_CHECK(cudaGetLastError());
+        }
+
+        launch_mmq_one(w_down, down, ne10_down_pad, n_expert_used, (const int *) src1_q8_1_down.get());
+        return true;
+    }
+#endif
+
     // Step 3 & 4: up and gate GEMMs sharing src1_q8_1, ids_dst, tile_spec!
-    launch_mmq_one(w_up,   up,   ne10_gu_pad, 1);
-    launch_mmq_one(w_gate, gate, ne10_gu_pad, 1);
+    launch_mmq_one(w_up,   up,   ne10_gu_pad, 1, (const int *) src1_q8_1.get());
+    launch_mmq_one(w_gate, gate, ne10_gu_pad, 1, (const int *) src1_q8_1.get());
 
     // Step 5: Fused SwiGLU(gate, up) -> Q8_1_MMQ directly into src1_q8_1 (eliminates swiglu_out F32 buffer!)
     const int64_t s01_gu = up->nb[1] / sizeof(float);
@@ -661,7 +712,7 @@ bool ggml_cuda_mul_mat_id_moe_mmq_fused(
     }
 
     // Step 6: down GEMM reusing ids_dst, tile_spec, and fused src1_q8_1!
-    launch_mmq_one(w_down, down, ne10_down_pad, n_expert_used);
+    launch_mmq_one(w_down, down, ne10_down_pad, n_expert_used, (const int *) src1_q8_1.get());
     return true;
 }
 
