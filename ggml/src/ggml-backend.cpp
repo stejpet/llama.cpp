@@ -2249,6 +2249,17 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 }
 
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
+static ggml_hip_p2p_cpy_slot_fn g_hip_p2p_cpy_slot_fn = NULL;
+
+static size_t ggml_hip_async_h2d_stage_limit(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char * env = getenv("GGML_HIP_ASYNC_H2D_LARGE");
+        cached = (env != NULL && atoi(env) == 0) ? 0 : 1;
+    }
+    return cached ? (size_t)(32u * 1024u * 1024u) : (size_t)262144u;
+}
+
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -2284,7 +2295,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         if (split_backend->iface.set_tensor_async != NULL &&
                 ggml_backend_buffer_is_host(input_buf) &&
                 !ggml_backend_buffer_is_host(dst_buf) &&
-                nbytes_in > 0 && nbytes_in <= 262144 &&
+                nbytes_in > 0 && nbytes_in <= ggml_hip_async_h2d_stage_limit() &&
                 input->type == input_cpy->type &&
                 ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) &&
                 strncmp(ggml_backend_name(split_backend), "ROCm", 4) == 0) {
@@ -2314,7 +2325,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         if (split_backend->iface.set_tensor_async != NULL &&
                 ggml_backend_buffer_is_host(input_buf) &&
                 !ggml_backend_buffer_is_host(dst_buf) &&
-                nbytes_in > 0 && nbytes_in <= 262144 &&
+                nbytes_in > 0 && nbytes_in <= ggml_hip_async_h2d_stage_limit() &&
                 input->type == input_cpy->type &&
                 ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) &&
                 strncmp(ggml_backend_name(split_backend), "ROCm", 4) == 0) {
@@ -2336,6 +2347,15 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+        return false;
+    }
+
+    // On ROCm/HIP with pipeline parallelism (4-way multi-buffered input_copies), hand off large inter-GPU
+    // activations via a dedicated async P2P copy stream gated ONLY on dst's cur_copy slot event (4 ubatches ago)
+    // instead of dst's current compute tail — hiding the 4.8ms GPU0->1 & 2.4ms GPU1->2 copies behind compute.
+    if (sched->events[split_backend_id][sched->cur_copy] != NULL &&
+            g_hip_p2p_cpy_slot_fn != NULL &&
+            g_hip_p2p_cpy_slot_fn(input_backend, split_backend, input, input_cpy, sched->events[split_backend_id][sched->cur_copy])) {
         return false;
     }
 
@@ -2418,6 +2438,10 @@ static ggml_hip_p2p_arm_fn g_hip_p2p_arm_fn = NULL;
 
 void ggml_backend_register_hip_p2p_arm(ggml_hip_p2p_arm_fn fn) {
     g_hip_p2p_arm_fn = fn;
+}
+
+void ggml_backend_register_hip_p2p_cpy_slot(ggml_hip_p2p_cpy_slot_fn fn) {
+    g_hip_p2p_cpy_slot_fn = fn;
 }
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {

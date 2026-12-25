@@ -2531,6 +2531,144 @@ __global__ static void ggml_hip_h2d_scatter_kernel(
     }
 }
 
+struct ggml_hip_large_h2d_slot {
+    size_t     beg = 0;
+    size_t     end = 0;
+    hipEvent_t ev  = nullptr;
+};
+
+struct ggml_hip_ctx_large_h2d_ring {
+    static constexpr size_t CAP      = 32 * 1024 * 1024; // 64 MiB pinned host ring (0 B VRAM, lazily allocated)
+    static constexpr size_t MAX_COPY = 32 * 1024 * 1024; // up to 32 MiB per async H2D tensor
+    static constexpr int    MAX_SLOTS = 64;
+
+    char * buf = nullptr;
+    size_t write_off = 0;
+    ggml_hip_large_h2d_slot slots[MAX_SLOTS];
+    int    head  = 0;
+    int    tail  = 0;
+    int    count = 0;
+    int    device = -1;
+};
+
+static bool ggml_hip_async_h2d_large_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HIP_ASYNC_H2D_LARGE");
+        return !(env != nullptr && atoi(env) == 0);
+    }();
+    return enabled;
+}
+
+static std::mutex g_hip_large_h2d_mtx;
+static std::unordered_map<ggml_backend_cuda_context *, ggml_hip_ctx_large_h2d_ring> g_hip_large_h2d_map;
+
+static void ggml_hip_ctx_large_h2d_free(ggml_backend_cuda_context * cuda_ctx) {
+    std::lock_guard<std::mutex> lock(g_hip_large_h2d_mtx);
+    auto it = g_hip_large_h2d_map.find(cuda_ctx);
+    if (it != g_hip_large_h2d_map.end()) {
+        auto & r = it->second;
+        if (r.device >= 0) {
+            const int prev_dev = ggml_cuda_get_device();
+            if (prev_dev != r.device) ggml_cuda_set_device(r.device);
+            for (int i = 0; i < ggml_hip_ctx_large_h2d_ring::MAX_SLOTS; ++i) {
+                if (r.slots[i].ev != nullptr) {
+                    (void) hipEventDestroy(r.slots[i].ev);
+                    r.slots[i].ev = nullptr;
+                }
+            }
+            if (r.buf != nullptr) {
+                (void) hipHostFree(r.buf);
+                r.buf = nullptr;
+            }
+            if (prev_dev != r.device) ggml_cuda_set_device(prev_dev);
+        }
+        g_hip_large_h2d_map.erase(it);
+    }
+}
+
+static void ggml_hip_ctx_large_h2d_prealloc(ggml_backend_cuda_context * cuda_ctx) {
+    if (!ggml_hip_async_h2d_large_enabled() || !ggml_hip_dev_async_h2d_enabled()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_hip_large_h2d_mtx);
+    auto & r = g_hip_large_h2d_map[cuda_ctx];
+    if (r.buf == nullptr) {
+        r.device = cuda_ctx->device;
+        ggml_cuda_set_device(r.device);
+        if (hipHostMalloc((void **) &r.buf, ggml_hip_ctx_large_h2d_ring::CAP, 0) != hipSuccess) {
+            (void) hipGetLastError();
+            r.buf = nullptr;
+            return;
+        }
+        memset(r.buf, 0, ggml_hip_ctx_large_h2d_ring::CAP);
+        for (int i = 0; i < ggml_hip_ctx_large_h2d_ring::MAX_SLOTS; ++i) {
+            CUDA_CHECK(hipEventCreateWithFlags(&r.slots[i].ev, hipEventDisableTiming));
+        }
+    }
+}
+
+static bool ggml_hip_ctx_large_h2d_copy(ggml_backend_cuda_context * cuda_ctx, void * dst, const void * src, size_t size) {
+    if (!ggml_hip_async_h2d_large_enabled() || !ggml_hip_dev_async_h2d_enabled()) {
+        return false;
+    }
+    if (size <= 262144u || size > ggml_hip_ctx_large_h2d_ring::MAX_COPY) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_hip_large_h2d_mtx);
+    auto & r = g_hip_large_h2d_map[cuda_ctx];
+    if (r.buf == nullptr) {
+        r.device = cuda_ctx->device;
+        ggml_cuda_set_device(r.device);
+        if (hipHostMalloc((void **) &r.buf, ggml_hip_ctx_large_h2d_ring::CAP, 0) != hipSuccess) {
+            (void) hipGetLastError();
+            r.buf = nullptr;
+            return false;
+        }
+        for (int i = 0; i < ggml_hip_ctx_large_h2d_ring::MAX_SLOTS; ++i) {
+            CUDA_CHECK(hipEventCreateWithFlags(&r.slots[i].ev, hipEventDisableTiming));
+        }
+    }
+
+    const size_t aligned = (size + 255u) & ~size_t(255u);
+    size_t off = r.write_off;
+    if (off + aligned > ggml_hip_ctx_large_h2d_ring::CAP) {
+        off = 0;
+    }
+    const size_t end = off + aligned;
+
+    // Wait on the newest in-flight slot overlapping [off, end) (FIFO stream ordering guarantees earlier ones are also done)
+    int wait_k = -1;
+    for (int k = 0; k < r.count; ++k) {
+        const int idx = (r.head + k) % ggml_hip_ctx_large_h2d_ring::MAX_SLOTS;
+        if (r.slots[idx].beg < end && off < r.slots[idx].end) {
+            wait_k = k;
+        }
+    }
+    if (wait_k >= 0) {
+        const int widx = (r.head + wait_k) % ggml_hip_ctx_large_h2d_ring::MAX_SLOTS;
+        CUDA_CHECK(hipEventSynchronize(r.slots[widx].ev));
+        r.head  = (r.head + wait_k + 1) % ggml_hip_ctx_large_h2d_ring::MAX_SLOTS;
+        r.count -= (wait_k + 1);
+    }
+    if (r.count >= ggml_hip_ctx_large_h2d_ring::MAX_SLOTS) {
+        CUDA_CHECK(hipEventSynchronize(r.slots[r.head].ev));
+        r.head = (r.head + 1) % ggml_hip_ctx_large_h2d_ring::MAX_SLOTS;
+        r.count--;
+    }
+
+    char * stage_ptr = r.buf + off;
+    memcpy(stage_ptr, src, size);
+    ggml_cuda_set_device(cuda_ctx->device);
+    CUDA_CHECK(hipMemcpyAsync(dst, stage_ptr, size, hipMemcpyHostToDevice, cuda_ctx->stream()));
+    CUDA_CHECK(hipEventRecord(r.slots[r.tail].ev, cuda_ctx->stream()));
+    r.slots[r.tail].beg = off;
+    r.slots[r.tail].end = end;
+    r.tail = (r.tail + 1) % ggml_hip_ctx_large_h2d_ring::MAX_SLOTS;
+    r.count++;
+    r.write_off = end;
+    return true;
+}
+
 struct ggml_hip_ctx_h2d_stage {
     char *              buf           = nullptr;
     char *              buf_dev       = nullptr;
@@ -2618,7 +2756,7 @@ static void ggml_hip_ctx_h2d_stage_free(ggml_backend_cuda_context * cuda_ctx) {
 }
 
 static bool ggml_hip_ctx_h2d_stage_copy(ggml_backend_cuda_context * cuda_ctx, void * dst, const void * src, size_t size) {
-    if (!ggml_hip_async_h2d_enabled() || size == 0 || size > 262144) {
+    if (!ggml_hip_dev_async_h2d_enabled() || size == 0 || size > 262144) {
         return false;
     }
     std::lock_guard<std::mutex> lock(g_hip_ctx_stage_mtx);
@@ -2700,6 +2838,7 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 #ifdef GGML_USE_HIP
     ggml_hip_ctx_h2d_stage_free(cuda_ctx);
+    ggml_hip_ctx_large_h2d_free(cuda_ctx);
 #endif
 
     delete cuda_ctx;
@@ -2722,6 +2861,12 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
             ggml_hip_maybe_repack_q6k_soa(cuda_ctx->device, tensor, offset, size, cuda_ctx->stream());
         }
         return;
+    }
+    if (!is_weight_buf && size > 262144u) {
+        ggml_hip_ctx_h2d_flush(cuda_ctx);
+        if (ggml_hip_ctx_large_h2d_copy(cuda_ctx, (char *) tensor->data + offset, data, size)) {
+            return;
+        }
     }
     ggml_hip_ctx_h2d_flush(cuda_ctx);
 #endif
@@ -2780,6 +2925,76 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
+
+#ifdef GGML_USE_HIP
+static bool ggml_hip_p2p_slot_event_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HIP_P2P_SLOT_EVENT");
+        if (env != nullptr && atoi(env) == 0) {
+            return false;
+        }
+        const char * env2 = getenv("GGML_HIP_P2P_ASYNC_STAGE");
+        return !(env2 != nullptr && atoi(env2) == 0);
+    }();
+    return enabled;
+}
+
+static bool ggml_hip_p2p_cpy_slot(
+        ggml_backend_t backend_src, ggml_backend_t backend_dst,
+        const ggml_tensor * src, ggml_tensor * dst,
+        ggml_backend_event_t dst_slot_ready) {
+    if (!ggml_hip_p2p_slot_event_enabled() || dst_slot_ready == nullptr) {
+        return false;
+    }
+    if (backend_src == backend_dst || !ggml_backend_is_cuda(backend_src) || !ggml_backend_is_cuda(backend_dst)) {
+        return false;
+    }
+    ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
+    ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    if (!ggml_backend_buffer_is_cuda(buf_src) || !ggml_backend_buffer_is_cuda(buf_dst)) {
+        return false;
+    }
+    const size_t nbytes = ggml_nbytes(dst);
+    if (nbytes < 262144u || !ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    ggml_backend_cuda_context * cuda_ctx_src = (ggml_backend_cuda_context *) backend_src->context;
+    ggml_backend_cuda_context * cuda_ctx_dst = (ggml_backend_cuda_context *) backend_dst->context;
+    ggml_backend_cuda_buffer_context * buf_ctx_src = (ggml_backend_cuda_buffer_context *) buf_src->context;
+    ggml_backend_cuda_buffer_context * buf_ctx_dst = (ggml_backend_cuda_buffer_context *) buf_dst->context;
+    if (cuda_ctx_src->device != buf_ctx_src->device || cuda_ctx_dst->device != buf_ctx_dst->device) {
+        return false;
+    }
+    const int src_physical = ggml_cuda_get_physical_device(cuda_ctx_src->device);
+    const int dst_physical = ggml_cuda_get_physical_device(cuda_ctx_dst->device);
+    if (src_physical == dst_physical) {
+        return false;
+    }
+
+    ggml_hip_dev_h2d_flush(cuda_ctx_src->device);
+    ggml_hip_dev_h2d_flush(cuda_ctx_dst->device);
+    ggml_hip_ctx_h2d_flush(cuda_ctx_src);
+    ggml_hip_ctx_h2d_flush(cuda_ctx_dst);
+
+    // Zero-extra-stream single-stream P2P copy:
+    // Wait ONLY on dst cur_copy slot event (4 ubatches ago -> already complete) instead of
+    // recording a fresh event on dst current compute tail (ubatch N-1). Avoids Vega 10 KFD
+    // multi-stream SDMA lockups, uses 0 B extra VRAM, and stays 100% bit-exact F32.
+    ggml_cuda_set_device(cuda_ctx_src->device);
+    CUDA_CHECK(hipStreamWaitEvent(cuda_ctx_src->stream(), (hipEvent_t) dst_slot_ready->context, 0));
+    CUDA_CHECK(hipMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, nbytes, cuda_ctx_src->stream()));
+
+    if (!cuda_ctx_src->copy_event) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_src->copy_event, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(hipEventRecord(cuda_ctx_src->copy_event, cuda_ctx_src->stream()));
+
+    ggml_cuda_set_device(cuda_ctx_dst->device);
+    CUDA_CHECK(hipStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
+    return true;
+}
+#endif // GGML_USE_HIP
 
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
@@ -5402,12 +5617,16 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
 
 #ifdef GGML_USE_HIP
     ggml_backend_register_hip_p2p_arm(ggml_hip_p2p_arm_handoff);
+    ggml_backend_register_hip_p2p_cpy_slot(ggml_hip_p2p_cpy_slot);
 #endif
     ggml_backend_cuda_context * ctx = new ggml_backend_cuda_context(device);
     if (ctx == nullptr) {
         GGML_LOG_ERROR("%s: failed to allocate context\n", __func__);
         return nullptr;
     }
+#ifdef GGML_USE_HIP
+    ggml_hip_ctx_large_h2d_prealloc(ctx);
+#endif
 
     ggml_backend_t cuda_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cuda_guid(),

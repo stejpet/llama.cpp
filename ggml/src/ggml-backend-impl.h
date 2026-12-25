@@ -312,6 +312,12 @@ extern "C" {
             const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, int n_copies);
     GGML_API void ggml_backend_register_hip_p2p_arm(ggml_hip_p2p_arm_fn fn);
 
+    typedef bool (*ggml_hip_p2p_cpy_slot_fn)(
+            ggml_backend_t backend_src, ggml_backend_t backend_dst,
+            const struct ggml_tensor * src, struct ggml_tensor * dst,
+            ggml_backend_event_t dst_slot_ready);
+    GGML_API void ggml_backend_register_hip_p2p_cpy_slot(ggml_hip_p2p_cpy_slot_fn fn);
+
 #ifdef  __cplusplus
 }
 #endif
