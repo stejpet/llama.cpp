@@ -43,6 +43,15 @@ LLAMA_API int32_t llama_batch_ext_add_embd_tensor(
         int32_t offset,
         int32_t n_tokens);
 
+// attach a caller-owned contiguous F32 tensor [n_embd, n_rows] directly without copying
+// batch must be empty; src must remain valid until llama_process() returns. Set positions separately
+// returns 0 on success, or a negative error code
+LLAMA_API int32_t llama_batch_ext_add_embd_tensor_view(
+        llama_batch_ext * batch,
+        llama_seq_id seq_id,
+        const ggml_tensor * src,
+        int32_t n_tokens);
+
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 

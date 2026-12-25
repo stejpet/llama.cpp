@@ -1673,6 +1673,35 @@ int32_t llama_batch_ext_add_embd_tensor(llama_batch_ext * batch, llama_seq_id se
     return first;
 }
 
+int32_t llama_batch_ext_add_embd_tensor_view(llama_batch_ext * batch, llama_seq_id seq_id, const ggml_tensor * src, int32_t n_tokens) {
+    if (!batch || !batch->tokens.empty() || batch->embd_tensor != nullptr) {
+        return -2;
+    }
+    const bool valid_width = src && (
+        (batch->n_embd_inp     > 0 && src->ne[0] == (int64_t) batch->n_embd_inp) ||
+        (batch->n_embd_inp_enc > 0 && src->ne[0] == (int64_t) batch->n_embd_inp_enc));
+    if (!valid_width || !src->data || src->type != GGML_TYPE_F32 || !ggml_is_matrix(src) ||
+            src->nb[1] != (size_t) src->ne[0]*sizeof(float) || !ggml_is_contiguous(src) ||
+            n_tokens <= 0 || (int64_t) n_tokens > src->ne[1]) {
+        return -2;
+    }
+    if (seq_id < 0 || seq_id >= batch->n_seq_max) {
+        return -3;
+    }
+    if ((size_t) n_tokens > batch->n_tokens_max) {
+        return -1;
+    }
+
+    batch->embd_tensor = const_cast<ggml_tensor *>(src);
+    batch->n_embd      = (size_t) src->ne[0];
+
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const int32_t idx = batch->add_token(seq_id);
+        batch->tokens[idx].has_embd = true;
+    }
+    return 0;
+}
+
 int32_t llama_batch_ext_add_embd_row(llama_batch_ext * batch, llama_seq_id seq_id, int32_t row) {
     int32_t idx = batch->add_token(seq_id);
     if (idx < 0) {

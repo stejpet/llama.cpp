@@ -14,11 +14,14 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <map>
 #include <random>
+#include <thread>
 #include <cinttypes>
 
 #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -1019,6 +1022,84 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
     int32_t swa_bound = 0;
 
+    // zero-copy double-buffered pinned host staging for host-path DFlash prompt injection (env LLAMA_DFLASH_FAST_PREFILL=0 disables)
+    bool fast_prefill = true;
+    ggml_context_ptr        feat_ctx[2];
+    ggml_backend_buffer_ptr feat_buf[2];
+    ggml_tensor *           feat_tensor[2] = { nullptr, nullptr };
+    int32_t                 feat_n_rows    = 0;
+
+    bool ensure_feat_buffers(int32_t n_rows) {
+        if (feat_tensor[0] && feat_tensor[1] && feat_n_rows >= n_rows) {
+            return true;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+        ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        if (gpu_dev) {
+            ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(gpu_dev);
+            if (host_buft) {
+                buft = host_buft;
+            }
+        }
+        for (int b = 0; b < 2; ++b) {
+            feat_buf[b].reset();
+            feat_ctx[b].reset();
+            feat_tensor[b] = nullptr;
+
+            ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+            ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_embd_enc, n_rows);
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+            if (!buf && buft != ggml_backend_cpu_buffer_type()) {
+                buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+            }
+            if (!buf) {
+                return false;
+            }
+            feat_ctx[b]    = std::move(ctx);
+            feat_buf[b]    = std::move(buf);
+            feat_tensor[b] = t;
+        }
+        feat_n_rows = n_rows;
+        return true;
+    }
+
+    void gather_features_mt(
+            float * dst,
+            const std::vector<const float *> & layers,
+            int32_t row_beg,
+            int32_t n_chunk) const {
+        const size_t n_k = layers.size();
+        const size_t row_floats_tgt = (size_t) n_embd_tgt;
+        const size_t row_floats_enc = (size_t) n_embd_enc;
+        const size_t row_bytes_tgt  = row_floats_tgt * sizeof(float);
+
+        auto worker = [&](int32_t i0, int32_t i1) {
+            for (int32_t i = i0; i < i1; ++i) {
+                float * dst_row = dst + (size_t) i * row_floats_enc;
+                const size_t src_off = (size_t) (row_beg + i) * row_floats_tgt;
+                for (size_t k = 0; k < n_k; ++k) {
+                    std::memcpy(dst_row + k * row_floats_tgt, layers[k] + src_off, row_bytes_tgt);
+                }
+            }
+        };
+
+        const int32_t n_thr = (n_chunk >= 32) ? 4 : 1;
+        if (n_thr <= 1) {
+            worker(0, n_chunk);
+            return;
+        }
+        std::thread threads[3];
+        for (int32_t t = 1; t < n_thr; ++t) {
+            const int32_t i0 = (n_chunk * t) / n_thr;
+            const int32_t i1 = (n_chunk * (t + 1)) / n_thr;
+            threads[t - 1] = std::thread(worker, i0, i1);
+        }
+        worker(0, n_chunk / n_thr);
+        for (int32_t t = 1; t < n_thr; ++t) {
+            threads[t - 1].join();
+        }
+    }
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1089,11 +1170,18 @@ protected:
         const int32_t n_swa_dft = llama_model_n_swa(model_dft);
 
         {
-            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            const char * env_swa = std::getenv("LLAMA_DFLASH_SWA_BOUND");
+            const bool swa_bound_enabled = !(env_swa && env_swa[0] == '0');
+            const bool has_hc  = llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            const bool all_swa = n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft);
+            const bool is_swa_bounded = (n_swa_dft > 1 && has_hc) || (swa_bound_enabled && all_swa);
             if (is_swa_bounded) {
                 GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+                LOG_INF("%s: - SWA bounded injection enabled (n_swa=%d, swa_bound=%d)\n", __func__, n_swa_dft, swa_bound);
             }
+            const char * env_fast = std::getenv("LLAMA_DFLASH_FAST_PREFILL");
+            fast_prefill = !(env_fast && env_fast[0] == '0');
         }
 
         const int32_t n_draft_max = opt.n_draft_max;
@@ -1275,6 +1363,62 @@ public:
                     }
                 }
             }
+            if (!use_dev_features && fast_prefill && start_offset < n_rows && ensure_feat_buffers(n_ubatch)) {
+                std::vector<const float *> layer_ptrs(target_layer_ids_n);
+                for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                    layer_ptrs[k] = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
+                    if (!layer_ptrs[k]) {
+                        GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
+                    }
+                }
+
+                int cur_buf = 0;
+                const int32_t first_chunk = std::min(n_ubatch, n_rows - start_offset);
+                gather_features_mt((float *) feat_tensor[cur_buf]->data, layer_ptrs, i_batch_beg[seq_id] + start_offset, first_chunk);
+
+                for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
+                    const int32_t n_chunk     = std::min(n_ubatch, n_rows - offset);
+                    const int32_t next_offset = offset + n_ubatch;
+                    std::future<void> next_gather;
+                    if (next_offset < n_rows) {
+                        const int32_t next_chunk = std::min(n_ubatch, n_rows - next_offset);
+                        const int nxt_buf = cur_buf ^ 1;
+                        const int32_t next_row_beg = i_batch_beg[seq_id] + next_offset;
+                        next_gather = std::async(std::launch::async, [this, nxt_buf, &layer_ptrs, next_row_beg, next_chunk]() {
+                            gather_features_mt((float *) feat_tensor[nxt_buf]->data, layer_ptrs, next_row_beg, next_chunk);
+                        });
+                    }
+
+                    batch_inject.clear();
+                    llama_batch_ext * raw_batch = batch_inject.batch.get();
+                    llama_batch_ext_clear(raw_batch);
+                    const int32_t add_rc = llama_batch_ext_add_embd_tensor_view(raw_batch, seq_id, feat_tensor[cur_buf], n_chunk);
+                    GGML_ASSERT(add_rc == 0);
+
+                    batch_inject.tokens.resize((size_t) n_chunk);
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
+                        const llama_pos pos_arr[4] = { p, p, p, 0 };
+                        llama_batch_ext_set_pos(raw_batch, i, pos_arr);
+                        batch_inject.tokens[i].pos[0] = p;
+                        batch_inject.tokens[i].seq_id = seq_id;
+                    }
+
+                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, raw_batch);
+                    if (next_gather.valid()) {
+                        next_gather.get();
+                    }
+                    if (rc != 0) {
+                        LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                                __func__, rc, (int) n_chunk, (int) offset);
+                        return false;
+                    }
+                    store_context_features(seq_id, n_chunk);
+                    cur_buf ^= 1;
+                }
+                continue;
+            }
+
             for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
