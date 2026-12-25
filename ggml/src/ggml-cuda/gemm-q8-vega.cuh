@@ -55,7 +55,8 @@ static __device__ __forceinline__ void q8g_swizzle_tile(int & bx, int & by, cons
 }
 #endif // __gfx900__
 
-// 1. 128x128x32 (512 threads, double-buffered LDS, flush every 128 K, L2 swizzle) -> 0 spills
+// 1. 128x128x32 (512 threads, double-buffered LDS, flush every 128 K, L2 swizzle + optional K-stagger) -> 0 spills
+template <bool STAGGER = false>
 __launch_bounds__(512, 1)
 static __global__ void gemm_q8_0_f32_tn_128x128x32_vega(
         const void * __restrict__ A_void,
@@ -89,18 +90,28 @@ static __global__ void gemm_q8_0_f32_tn_128x128x32_vega(
 
     const char * a_row  = reinterpret_cast<const char *>(A_void) + (size_t) min(gm, M - 1) * (size_t) n_kb * sizeof(block_q8_0);
     const float * b_row = B + (size_t) min(gn, N - 1) * (size_t) K;
+    const int shift = (STAGGER && n_kb > 0) ? (((bx >> 2) * 11 + by * 5) % n_kb) : 0;
+    auto get_kb = [&](int it) {
+        if constexpr (!STAGGER) { return it; }
+        int o = it + shift;
+        if (o >= n_kb) o -= n_kb;
+        return o;
+    };
 
     if (n_kb > 0) {
+        const int kb0 = get_kb(0);
+        const size_t aoff0 = (size_t) kb0 * sizeof(block_q8_0);
         half d0 = __float2half(0.0f);
         uint2 q0 = make_uint2(0, 0);
         float4 b0 = make_float4(0, 0, 0, 0), b1 = make_float4(0, 0, 0, 0);
         if (gm < M) {
-            d0 = *reinterpret_cast<const half *>(a_row);
-            q0 = *reinterpret_cast<const uint2 *>(a_row + 2 + lane * 8);
+            d0 = *reinterpret_cast<const half *>(a_row + aoff0);
+            q0 = *reinterpret_cast<const uint2 *>(a_row + aoff0 + 2 + lane * 8);
         }
         if (gn < N) {
-            b0 = *reinterpret_cast<const float4 *>(b_row + lane * 8);
-            b1 = *reinterpret_cast<const float4 *>(b_row + lane * 8 + 4);
+            const float * bp0 = b_row + (size_t) (kb0 << 5) + lane * 8;
+            b0 = *reinterpret_cast<const float4 *>(bp0);
+            b1 = *reinterpret_cast<const float4 *>(bp0 + 4);
         }
         half2 ah[4], bh[4];
         q8g_dequant_8(q0, d0, ah);
@@ -120,13 +131,14 @@ static __global__ void gemm_q8_0_f32_tn_128x128x32_vega(
         uint2 q0 = make_uint2(0, 0);
         float4 b0 = make_float4(0, 0, 0, 0), b1 = make_float4(0, 0, 0, 0);
         if (kb + 1 < n_kb) {
-            const size_t aoff = (size_t) (kb + 1) * sizeof(block_q8_0);
+            const int kb_n = get_kb(kb + 1);
+            const size_t aoff = (size_t) kb_n * sizeof(block_q8_0);
             if (gm < M) {
                 d0 = *reinterpret_cast<const half *>(a_row + aoff);
                 q0 = *reinterpret_cast<const uint2 *>(a_row + aoff + 2 + lane * 8);
             }
             if (gn < N) {
-                const float * bp = b_row + (size_t) ((kb + 1) << 5) + lane * 8;
+                const float * bp = b_row + (size_t) (kb_n << 5) + lane * 8;
                 b0 = *reinterpret_cast<const float4 *>(bp);
                 b1 = *reinterpret_cast<const float4 *>(bp + 4);
             }
@@ -197,7 +209,8 @@ static __global__ void gemm_q8_0_f32_tn_128x128x32_vega(
 #endif
 }
 
-// 2. 128x64x32 (256 threads, double-buffered LDS, flush every 128 K, L2 swizzle, single-buf va1 -> 0 spills!)
+// 2. 128x64x32 (256 threads, double-buffered LDS, flush every 128 K, Split-K + K-stagger, single-buf va1 -> 0 spills!)
+template <int SPLIT_K = 1, bool STAGGER = false>
 __launch_bounds__(256, 2)
 static __global__ void gemm_q8_0_f32_tn_128x64x32_vega(
         const void * __restrict__ A_void,
@@ -206,11 +219,24 @@ static __global__ void gemm_q8_0_f32_tn_128x64x32_vega(
         const int M, const int N, const int K) {
 #if defined(__gfx900__)
     int bx, by;
-    q8g_swizzle_tile(bx, by, gridDim.x, gridDim.y);
+    if constexpr (SPLIT_K == 1) { q8g_swizzle_tile(bx, by, gridDim.x, gridDim.y); }
+    else { bx = blockIdx.x; by = blockIdx.y; }
+    const int bz   = blockIdx.z;
     const int tid  = threadIdx.x;
     const int tx   = tid & 15;
     const int ty   = tid >> 4;
     const int n_kb = K >> 5;
+    const int kb_start = (SPLIT_K > 1) ? ((bz * n_kb) / SPLIT_K) : 0;
+    const int kb_end   = (SPLIT_K > 1) ? (((bz + 1) * n_kb) / SPLIT_K) : n_kb;
+    const int n_it     = kb_end - kb_start;
+    if (n_it <= 0) return;
+    const int shift = STAGGER ? ((bx * 7 + by * 5 + bz * 3) % n_it) : 0;
+    auto get_kb = [&](int it) {
+        if constexpr (!STAGGER) { return kb_start + it; }
+        int o = it + shift;
+        if (o >= n_it) o -= n_it;
+        return kb_start + o;
+    };
 
     __shared__ half2 As[2][16][132];
     __shared__ half2 Bs[2][16][68];
@@ -235,13 +261,19 @@ static __global__ void gemm_q8_0_f32_tn_128x64x32_vega(
     const char * a_row1 = reinterpret_cast<const char *>(A_void) + (size_t) min(gm1, M - 1) * row_bytes;
     const float * b_row = B + (size_t) min(gn, N - 1) * (size_t) K;
 
-    if (n_kb > 0) {
+    {
+        const int kb0 = get_kb(0);
+        const size_t aoff0 = (size_t) kb0 * sizeof(block_q8_0);
         half d0 = __float2half(0.0f), d1 = __float2half(0.0f);
         uint2 q0 = make_uint2(0, 0), q1 = make_uint2(0, 0);
         float4 b0 = make_float4(0, 0, 0, 0), b1 = make_float4(0, 0, 0, 0);
-        if (gm0 < M) { d0 = *reinterpret_cast<const half *>(a_row0); q0 = *reinterpret_cast<const uint2 *>(a_row0 + 2 + lane * 8); }
-        if (gm1 < M) { d1 = *reinterpret_cast<const half *>(a_row1); q1 = *reinterpret_cast<const uint2 *>(a_row1 + 2 + lane * 8); }
-        if (gn < N)  { b0 = *reinterpret_cast<const float4 *>(b_row + lane * 8); b1 = *reinterpret_cast<const float4 *>(b_row + lane * 8 + 4); }
+        if (gm0 < M) { d0 = *reinterpret_cast<const half *>(a_row0 + aoff0); q0 = *reinterpret_cast<const uint2 *>(a_row0 + aoff0 + 2 + lane * 8); }
+        if (gm1 < M) { d1 = *reinterpret_cast<const half *>(a_row1 + aoff0); q1 = *reinterpret_cast<const uint2 *>(a_row1 + aoff0 + 2 + lane * 8); }
+        if (gn < N)  {
+            const float * bp0 = b_row + (size_t) (kb0 << 5) + lane * 8;
+            b0 = *reinterpret_cast<const float4 *>(bp0);
+            b1 = *reinterpret_cast<const float4 *>(bp0 + 4);
+        }
         half2 ah0[4], ah1[4], bh[4];
         q8g_dequant_8(q0, d0, ah0);
         q8g_dequant_8(q1, d1, ah1);
@@ -255,18 +287,19 @@ static __global__ void gemm_q8_0_f32_tn_128x64x32_vega(
     }
     __syncthreads();
 
-    for (int kb = 0; kb < n_kb; ++kb) {
-        const int cur = kb & 1;
+    for (int it = 0; it < n_it; ++it) {
+        const int cur = it & 1;
         const int nxt = cur ^ 1;
         half d0 = __float2half(0.0f), d1 = __float2half(0.0f);
         uint2 q0 = make_uint2(0, 0), q1 = make_uint2(0, 0);
         float4 b0 = make_float4(0, 0, 0, 0), b1 = make_float4(0, 0, 0, 0);
-        if (kb + 1 < n_kb) {
-            const size_t aoff = (size_t) (kb + 1) * sizeof(block_q8_0);
+        if (it + 1 < n_it) {
+            const int kb_n = get_kb(it + 1);
+            const size_t aoff = (size_t) kb_n * sizeof(block_q8_0);
             if (gm0 < M) { d0 = *reinterpret_cast<const half *>(a_row0 + aoff); q0 = *reinterpret_cast<const uint2 *>(a_row0 + aoff + 2 + lane * 8); }
             if (gm1 < M) { d1 = *reinterpret_cast<const half *>(a_row1 + aoff); q1 = *reinterpret_cast<const uint2 *>(a_row1 + aoff + 2 + lane * 8); }
             if (gn < N)  {
-                const float * bp = b_row + (size_t) ((kb + 1) << 5) + lane * 8;
+                const float * bp = b_row + (size_t) (kb_n << 5) + lane * 8;
                 b0 = *reinterpret_cast<const float4 *>(bp);
                 b1 = *reinterpret_cast<const float4 *>(bp + 4);
             }
@@ -295,7 +328,7 @@ static __global__ void gemm_q8_0_f32_tn_128x64x32_vega(
                 for (int j = 0; j < 4; ++j) p[i + 4][j] = __hfma2(av1[i], bv[j], p[i + 4][j]);
         }
 
-        if ((kb & 3) == 3 || kb + 1 == n_kb) {
+        if ((it & 3) == 3 || it + 1 == n_it) {
 #pragma unroll
             for (int i = 0; i < 8; ++i)
 #pragma unroll
@@ -305,7 +338,7 @@ static __global__ void gemm_q8_0_f32_tn_128x64x32_vega(
                 }
         }
 
-        if (kb + 1 < n_kb) {
+        if (it + 1 < n_it) {
             half2 ah0[4], ah1[4], bh[4];
             q8g_dequant_8(q0, d0, ah0);
             q8g_dequant_8(q1, d1, ah1);
@@ -320,6 +353,7 @@ static __global__ void gemm_q8_0_f32_tn_128x64x32_vega(
         }
     }
 
+    float * C_out = (SPLIT_K > 1) ? (C + (size_t) bz * (size_t) M * (size_t) N) : C;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int col = by * 64 + ty * 4 + j;
@@ -328,8 +362,8 @@ static __global__ void gemm_q8_0_f32_tn_128x64x32_vega(
             for (int i = 0; i < 4; ++i) {
                 const int r0 = bx * 128 + tx * 4 + i;
                 const int r1 = r0 + 64;
-                if (r0 < M) C[(size_t) col * M + r0] = acc[i][j];
-                if (r1 < M) C[(size_t) col * M + r1] = acc[i + 4][j];
+                if (r0 < M) C_out[(size_t) col * M + r0] = acc[i][j];
+                if (r1 < M) C_out[(size_t) col * M + r1] = acc[i + 4][j];
             }
         }
     }
@@ -338,8 +372,8 @@ static __global__ void gemm_q8_0_f32_tn_128x64x32_vega(
 #endif
 }
 
-// 3. 64x64x32 (256 threads, double-buffered LDS, flush every 128 K, SplitK support) -> 0 spills
-template <int SPLIT_K>
+// 3. 64x64x32 (256 threads, double-buffered LDS, flush every 128 K, SplitK + K-stagger) -> 0 spills
+template <int SPLIT_K, bool STAGGER = false>
 __launch_bounds__(256, 3)
 static __global__ void gemm_q8_0_f32_tn_64x64x32_vega(
         const void * __restrict__ A_void,
@@ -378,18 +412,27 @@ static __global__ void gemm_q8_0_f32_tn_64x64x32_vega(
 
     const char * a_row  = reinterpret_cast<const char *>(A_void) + (size_t) min(gm, M - 1) * (size_t) n_kb * sizeof(block_q8_0);
     const float * b_row = B + (size_t) min(gn, N - 1) * (size_t) K;
+    const int n_it = kb_end - kb_start;
+    const int shift = (STAGGER && n_it > 0) ? ((bx * 7 + by * 5 + bz * 3) % n_it) : 0;
+    auto get_kb = [&](int it) {
+        if constexpr (!STAGGER) { return kb_start + it; }
+        int o = it + shift;
+        if (o >= n_it) o -= n_it;
+        return kb_start + o;
+    };
 
-    if (kb_start < kb_end) {
+    if (n_it > 0) {
+        const int kb0 = get_kb(0);
         half d0 = __float2half(0.0f);
         uint2 q0 = make_uint2(0, 0);
         float4 b0 = make_float4(0, 0, 0, 0), b1 = make_float4(0, 0, 0, 0);
         if (gm < M) {
-            const char * blk = a_row + (size_t) kb_start * sizeof(block_q8_0);
+            const char * blk = a_row + (size_t) kb0 * sizeof(block_q8_0);
             d0 = *reinterpret_cast<const half *>(blk);
             q0 = *reinterpret_cast<const uint2 *>(blk + 2 + lane * 8);
         }
         if (gn < N) {
-            const float * bp = b_row + (size_t) (kb_start << 5) + lane * 8;
+            const float * bp = b_row + (size_t) (kb0 << 5) + lane * 8;
             b0 = *reinterpret_cast<const float4 *>(bp);
             b1 = *reinterpret_cast<const float4 *>(bp + 4);
         }
@@ -404,20 +447,21 @@ static __global__ void gemm_q8_0_f32_tn_64x64x32_vega(
     }
     __syncthreads();
 
-    for (int kb = kb_start; kb < kb_end; ++kb) {
-        const int cur = (kb - kb_start) & 1;
+    for (int it = 0; it < n_it; ++it) {
+        const int cur = it & 1;
         const int nxt = cur ^ 1;
         half d0 = __float2half(0.0f);
         uint2 q0 = make_uint2(0, 0);
         float4 b0 = make_float4(0, 0, 0, 0), b1 = make_float4(0, 0, 0, 0);
-        if (kb + 1 < kb_end) {
+        if (it + 1 < n_it) {
+            const int kb_n = get_kb(it + 1);
             if (gm < M) {
-                const char * blk = a_row + (size_t) (kb + 1) * sizeof(block_q8_0);
+                const char * blk = a_row + (size_t) kb_n * sizeof(block_q8_0);
                 d0 = *reinterpret_cast<const half *>(blk);
                 q0 = *reinterpret_cast<const uint2 *>(blk + 2 + lane * 8);
             }
             if (gn < N) {
-                const float * bp = b_row + (size_t) ((kb + 1) << 5) + lane * 8;
+                const float * bp = b_row + (size_t) (kb_n << 5) + lane * 8;
                 b0 = *reinterpret_cast<const float4 *>(bp);
                 b1 = *reinterpret_cast<const float4 *>(bp + 4);
             }
@@ -440,7 +484,7 @@ static __global__ void gemm_q8_0_f32_tn_64x64x32_vega(
                 for (int j = 0; j < 4; ++j) p[i][j] = __hfma2(av[i], bv[j], p[i][j]);
         }
 
-        if (((kb - kb_start) & 3) == 3 || kb + 1 == kb_end) {
+        if ((it & 3) == 3 || it + 1 == n_it) {
 #pragma unroll
             for (int i = 0; i < 4; ++i)
 #pragma unroll
@@ -450,7 +494,7 @@ static __global__ void gemm_q8_0_f32_tn_64x64x32_vega(
                 }
         }
 
-        if (kb + 1 < kb_end) {
+        if (it + 1 < n_it) {
             half2 ah[4], bh[4];
             q8g_dequant_8(q0, d0, ah);
             q8g_cvt_f32_8(b0, b1, bh);

@@ -143,6 +143,181 @@ static __global__ void top_k_radix_histogram(
     block_histograms[histogram_offset + tid] = histogram[tid];
 }
 
+#if defined(GGML_USE_HIP)
+static bool ggml_hip_topk_radix_fast_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_HIP_TOPK_RADIX_FAST");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    return enabled;
+}
+
+__launch_bounds__(256, 4)
+static __global__ void top_k_radix_select_par_wave64(
+        const int * __restrict__ block_histograms,
+        top_k_radix_state * __restrict__ states,
+        int blocks_per_row,
+        int shift) {
+    constexpr int NBINS = 256;
+    const int row     = blockIdx.x;
+    const int tid     = threadIdx.x; // 0..255 (4 wave64s)
+    const int wid     = tid >> 6;
+    const int lane    = tid & 63;
+    const int rev_bin = (NBINS - 1) - tid;
+
+    int count = 0;
+    for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
+        const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
+        count += block_histograms[offset + rev_bin];
+    }
+
+    int scan = count;
+#pragma unroll
+    for (int off = 1; off < 64; off <<= 1) {
+        const int o = __shfl_up(scan, off, 64);
+        if (lane >= off) {
+            scan += o;
+        }
+    }
+    __shared__ int wsum[4];
+    if (lane == 63) {
+        wsum[wid] = scan;
+    }
+    __syncthreads();
+
+    const int woff = (wid > 0 ? wsum[0] : 0) + (wid > 1 ? wsum[1] : 0) + (wid > 2 ? wsum[2] : 0);
+    const int inc  = scan + woff;
+    const int exc  = inc - count;
+
+    top_k_radix_state state = states[row];
+    if (exc < state.rank && (state.rank <= inc || rev_bin == 0)) {
+        state.rank        -= exc;
+        state.prefix      |= (uint32_t) rev_bin << shift;
+        state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+        states[row] = state;
+    }
+}
+
+// Single-launch 4-pass radix-256 top-k for decode / moderate ncols (<= 4096, nrows <= 64):
+// replaces 10 launches (init + 4*hist + 4*select + gather) and global histogram traffic with 1 launch.
+__launch_bounds__(256, 4)
+static __global__ void top_k_radix_single_block_wave64(
+        const float * __restrict__ src,
+        int * __restrict__ dst,
+        int ncols,
+        int k) {
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 6;
+    const int lane = tid & 63;
+    const float * row_src = src + (size_t) row * ncols;
+    int *         row_dst = dst + (size_t) row * k;
+
+    __shared__ int      hist[256];
+    __shared__ int      wsum[4];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int      s_rank;
+    __shared__ int      s_greater_cnt;
+    __shared__ int      s_tie_cnt;
+
+    if (tid == 0) {
+        s_prefix      = 0;
+        s_mask        = 0;
+        s_rank        = k;
+        s_greater_cnt = 0;
+        s_tie_cnt     = 0;
+    }
+    __syncthreads();
+
+#pragma unroll 1
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
+        __syncthreads();
+
+        const uint32_t pfx  = s_prefix;
+        const uint32_t mask = s_mask;
+        for (int col = tid; col < ncols; col += 256) {
+            const uint32_t key = top_k_float_to_ordered(row_src[col]);
+            if ((key & mask) == pfx) {
+                atomicAdd(&hist[(key >> shift) & 255u], 1);
+            }
+        }
+        __syncthreads();
+
+        const int rev_bin = 255 - tid;
+        const int c       = hist[rev_bin];
+        int scan = c;
+#pragma unroll
+        for (int off = 1; off < 64; off <<= 1) {
+            const int o = __shfl_up(scan, off, 64);
+            if (lane >= off) {
+                scan += o;
+            }
+        }
+        if (lane == 63) {
+            wsum[wid] = scan;
+        }
+        __syncthreads();
+
+        const int woff = (wid > 0 ? wsum[0] : 0) + (wid > 1 ? wsum[1] : 0) + (wid > 2 ? wsum[2] : 0);
+        const int inc  = scan + woff;
+        const int exc  = inc - c;
+        const int rk   = s_rank;
+        if (exc < rk && (rk <= inc || rev_bin == 0)) {
+            s_prefix = pfx  | ((uint32_t) rev_bin << shift);
+            s_mask   = mask | (255u << shift);
+            s_rank   = rk - exc;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t threshold = s_prefix;
+    const int rem_rank       = s_rank;
+    const int tie_base       = k - rem_rank;
+    for (int base = 0; base < ncols; base += 256) {
+        const int      col   = base + tid;
+        const bool     in_b  = col < ncols;
+        const uint32_t key   = in_b ? top_k_float_to_ordered(row_src[col]) : 0u;
+        const bool     is_gt = in_b && (key > threshold);
+        const bool     is_eq = in_b && (key == threshold);
+
+        const uint64_t gt_mask = __ballot(is_gt);
+        const int      gt_cnt  = __popcll(gt_mask);
+        int gt_base = 0;
+        if (lane == 0 && gt_cnt > 0) {
+            gt_base = atomicAdd(&s_greater_cnt, gt_cnt);
+        }
+        gt_base = __shfl(gt_base, 0, 64);
+        if (is_gt) {
+            const int pos = gt_base + __popcll(gt_mask & ((1ULL << lane) - 1));
+            row_dst[pos] = col;
+        }
+
+        const uint64_t eq_mask = __ballot(is_eq);
+        const int      eq_cnt  = __popcll(eq_mask);
+        if (lane == 0) {
+            wsum[wid] = eq_cnt;
+        }
+        __syncthreads();
+        const int cur_t  = s_tie_cnt;
+        const int w_eq   = (wid > 0 ? wsum[0] : 0) + (wid > 1 ? wsum[1] : 0) + (wid > 2 ? wsum[2] : 0);
+        const int tot_eq = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        if (is_eq) {
+            const int tpos = cur_t + w_eq + __popcll(eq_mask & ((1ULL << lane) - 1));
+            if (tpos < rem_rank) {
+                row_dst[tie_base + tpos] = col;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            s_tie_cnt = cur_t + tot_eq;
+        }
+        __syncthreads();
+    }
+}
+#endif
+
 template<int BLOCK_SIZE, int RADIX_BITS>
 static __global__ void top_k_radix_select(
         const int * __restrict__ block_histograms,
@@ -252,12 +427,183 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+#if defined(GGML_USE_HIP)
+static bool ggml_hip_topk_radix_fused_row_enabled() {
+    static const bool enabled = []() {
+        const char * e = std::getenv("GGML_HIP_TOPK_RADIX_FUSED_ROW");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return enabled;
+}
+
+// Single-launch 1-block-per-row 4-pass radix-256 top-k for prefill (nrows >= 32, arbitrary ncols).
+// Eliminates 9 extra launches + 31 MB global histogram traffic, uses 1 KiB LDS (4 WGs/CU),
+// exact hist[bin] == rank early exit (skips Passes 2-3 when k-th boundary is unique), and 0 global atomics.
+__launch_bounds__(256, 4)
+static __global__ void top_k_radix_fused_row_wave64(
+        const float * __restrict__ src,
+        int         * __restrict__ dst,
+        const int ncols,
+        const int k) {
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 63;
+    const int warp = tid >> 6;
+
+    const float * __restrict__ row_src = src + (size_t) row * (size_t) ncols;
+    int         * __restrict__ row_dst = dst + (size_t) row * (size_t) k;
+
+    __shared__ int      hist[256];
+    __shared__ int      s_warp[4];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int      s_rank;
+    __shared__ int      s_done;
+    __shared__ int      s_gt_cnt;
+
+    uint32_t prefix      = 0u;
+    uint32_t prefix_mask = 0u;
+    int      rank        = k;
+    int      done        = 0;
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
+        __syncthreads();
+
+        int col = tid;
+        for (; col + 3 * 256 < ncols; col += 4 * 256) {
+            const uint32_t k0 = top_k_float_to_ordered(row_src[col + 0 * 256]);
+            const uint32_t k1 = top_k_float_to_ordered(row_src[col + 1 * 256]);
+            const uint32_t k2 = top_k_float_to_ordered(row_src[col + 2 * 256]);
+            const uint32_t k3 = top_k_float_to_ordered(row_src[col + 3 * 256]);
+            if (shift == 24) {
+                atomicAdd(&hist[(k0 >> 24) & 255u], 1);
+                atomicAdd(&hist[(k1 >> 24) & 255u], 1);
+                atomicAdd(&hist[(k2 >> 24) & 255u], 1);
+                atomicAdd(&hist[(k3 >> 24) & 255u], 1);
+            } else {
+                if ((k0 & prefix_mask) == prefix) atomicAdd(&hist[(k0 >> shift) & 255u], 1);
+                if ((k1 & prefix_mask) == prefix) atomicAdd(&hist[(k1 >> shift) & 255u], 1);
+                if ((k2 & prefix_mask) == prefix) atomicAdd(&hist[(k2 >> shift) & 255u], 1);
+                if ((k3 & prefix_mask) == prefix) atomicAdd(&hist[(k3 >> shift) & 255u], 1);
+            }
+        }
+        for (; col < ncols; col += 256) {
+            const uint32_t ky = top_k_float_to_ordered(row_src[col]);
+            if (shift == 24 || (ky & prefix_mask) == prefix) {
+                atomicAdd(&hist[(ky >> shift) & 255u], 1);
+            }
+        }
+        __syncthreads();
+
+        // Parallel 4-wave64 reverse inclusive prefix sum over hist[255..0]
+        const int rbin = 255 - tid;
+        const int c = hist[rbin];
+        int v = c;
+#pragma unroll
+        for (int off = 1; off < 64; off <<= 1) {
+            const int up = __shfl_up(v, off, 64);
+            if (lane >= off) v += up;
+        }
+        if (lane == 63) s_warp[warp] = v;
+        __syncthreads();
+        int w_pre = 0;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (w < warp) w_pre += s_warp[w];
+        }
+        const int incl = v + w_pre;
+        const int excl = incl - c;
+        if (excl < rank && incl >= rank) {
+            const int new_rank = rank - excl;
+            s_rank   = new_rank;
+            s_prefix = prefix | ((uint32_t) rbin << shift);
+            s_mask   = prefix_mask | (0xFFu << shift);
+            s_done   = (c == new_rank) ? 1 : 0;
+        }
+        __syncthreads();
+        prefix      = s_prefix;
+        prefix_mask = s_mask;
+        rank        = s_rank;
+        done        = s_done;
+        if (done) break;
+    }
+
+    if (tid == 0) s_gt_cnt = 0;
+    __syncthreads();
+
+    int tie_pos = 0;
+    for (int tile = 0; tile < ncols; tile += 256) {
+        const int col = tile + tid;
+        bool is_gt = false;
+        bool is_eq = false;
+        if (col < ncols) {
+            const uint32_t ky = top_k_float_to_ordered(row_src[col]);
+            if (done) {
+                is_gt = ((ky & prefix_mask) >= prefix);
+            } else {
+                is_gt = (ky > prefix);
+                is_eq = (ky == prefix);
+            }
+        }
+
+        // Emit greater elements with 1 LDS atomic per wave64
+        const uint64_t gt_ballot = __ballot(is_gt);
+        const int w_gt = __popcll(gt_ballot);
+        int w_base = 0;
+        if (lane == 0 && w_gt > 0) {
+            w_base = atomicAdd(&s_gt_cnt, w_gt);
+        }
+        w_base = __shfl(w_base, 0, 64);
+        if (is_gt) {
+            const int off = __popcll(gt_ballot & ((1ULL << lane) - 1ULL));
+            row_dst[w_base + off] = col;
+        }
+
+        // Emit ties in strictly ascending column order (only when !done and tie_pos < rank)
+        if (!done && tie_pos < rank) {
+            const uint64_t eq_ballot = __ballot(is_eq);
+            if (lane == 0) s_warp[warp] = __popcll(eq_ballot);
+            __syncthreads();
+            int before = 0;
+            int tot    = 0;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                if (w < warp) before += s_warp[w];
+                tot += s_warp[w];
+            }
+            if (is_eq) {
+                const int tp = tie_pos + before + __popcll(eq_ballot & ((1ULL << lane) - 1ULL));
+                if (tp < rank) {
+                    row_dst[k - rank + tp] = col;
+                }
+            }
+            tie_pos += tot;
+            __syncthreads();
+        }
+    }
+}
+#endif
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
     constexpr int BLOCK_SIZE = 256;
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;
+#if defined(GGML_USE_HIP)
+    const int dev_warp = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    if (ggml_hip_topk_radix_fast_enabled() && dev_warp == 64 &&
+            ncols > 0 && k >= 1 && k <= ncols && ncols <= 4096 && nrows <= 16) {
+        top_k_radix_single_block_wave64<<<(int) nrows, 256, 0, stream>>>(src, dst, ncols, k);
+        return;
+    }
+    if (ggml_hip_topk_radix_fused_row_enabled() && dev_warp == 64 &&
+            ncols > 0 && k >= 1 && k <= ncols && nrows >= 32 && nrows <= INT_MAX) {
+        top_k_radix_fused_row_wave64<<<(int) nrows, 256, 0, stream>>>(src, dst, ncols, k);
+        return;
+    }
+#endif
     const int blocks_per_row = (int) std::min<int64_t>(((int64_t) ncols + 1023) / 1024, 64);
     // each block of a row reads a contiguous range of whole tiles
     const int block_cols = (int) (((int64_t) ncols + blocks_per_row * BLOCK_SIZE - 1) / (blocks_per_row * BLOCK_SIZE) * BLOCK_SIZE);
@@ -280,6 +626,11 @@ static void top_k_radix_cuda(
             top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
                 <<<row_grid, BLOCK_SIZE, 0, stream>>>(
                     src, states, histograms, ncols, block_cols, blocks_per_row, shift);
+#if defined(GGML_USE_HIP)
+            if (ggml_hip_topk_radix_fast_enabled() && dev_warp == 64 && iter_nrows <= 16) {
+                top_k_radix_select_par_wave64<<<iter_nrows, 256, 0, stream>>>(histograms, states, blocks_per_row, shift);
+            } else
+#endif
             top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
                 <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
         }

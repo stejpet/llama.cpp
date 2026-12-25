@@ -649,6 +649,94 @@ static __global__ void mul_mat_vec_f_wave64_vec4(
     }
 }
 
+
+// Full-row 256-thread (4 wave64s x 16B = 4096 B/row) BF16 MMVF for K=2048 (ple_key/ple_value/indexer.q_proj):
+// Breaks Vega 10's 4096 B power-of-2 HBM2 channel aliasing & >1024-WG dispatch cliff,
+// caching y in registers across rows (320-384 GB/s vs 120-165 GB/s, 0 spills).
+static bool ggml_hip_bf16_fullrow_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_HIP_BF16_FULLROW");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    return enabled;
+}
+
+template <int ncols_dst, int UNROLL_R, int MIN_BLOCKS>
+__launch_bounds__(256, MIN_BLOCKS)
+static __global__ void mul_mat_vec_f_bf16_fullrow_k2048_wave64(
+        const nv_bfloat16 * __restrict__ x,
+        const float       * __restrict__ y,
+        float             * __restrict__ dst,
+        const int                        nrows,
+        const int                        stride_row,
+        const int                        stride_col_y,
+        const int                        stride_col_dst) {
+    const int lane = threadIdx.x;
+    const int wid  = threadIdx.y;
+    const int tid  = wid * 64 + lane; // 0..255 -> 256 * 8 = 2048 BF16 elems
+    __shared__ float smem[UNROLL_R][ncols_dst][4];
+
+    float4 yv0[ncols_dst];
+    float4 yv1[ncols_dst];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const float4 * y4 = reinterpret_cast<const float4 *>(y + (int64_t) j * stride_col_y);
+        yv0[j] = y4[2 * tid];
+        yv1[j] = y4[2 * tid + 1];
+    }
+
+    const int stride_r = (int) gridDim.x * UNROLL_R;
+    for (int r0 = (int) blockIdx.x * UNROLL_R; r0 < nrows; r0 += stride_r) {
+        uint4 xv[UNROLL_R];
+#pragma unroll
+        for (int r = 0; r < UNROLL_R; ++r) {
+            const int row = r0 + r;
+            if (row < nrows) {
+                xv[r] = reinterpret_cast<const uint4 *>(x + (int64_t) row * stride_row)[tid];
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < UNROLL_R; ++r) {
+            if (r0 + r < nrows) {
+                const float f0 = __uint_as_float((xv[r].x & 0xFFFFu) << 16);
+                const float f1 = __uint_as_float( xv[r].x & 0xFFFF0000u);
+                const float f2 = __uint_as_float((xv[r].y & 0xFFFFu) << 16);
+                const float f3 = __uint_as_float( xv[r].y & 0xFFFF0000u);
+                const float f4 = __uint_as_float((xv[r].z & 0xFFFFu) << 16);
+                const float f5 = __uint_as_float( xv[r].z & 0xFFFF0000u);
+                const float f6 = __uint_as_float((xv[r].w & 0xFFFFu) << 16);
+                const float f7 = __uint_as_float( xv[r].w & 0xFFFF0000u);
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+                    float s = f0 * yv0[j].x;
+                    s = fmaf(f1, yv0[j].y, s);
+                    s = fmaf(f2, yv0[j].z, s);
+                    s = fmaf(f3, yv0[j].w, s);
+                    s = fmaf(f4, yv1[j].x, s);
+                    s = fmaf(f5, yv1[j].y, s);
+                    s = fmaf(f6, yv1[j].z, s);
+                    s = fmaf(f7, yv1[j].w, s);
+                    s = warp_reduce_sum<64, true>(s);
+                    if (lane == 0) {
+                        smem[r][j][wid] = s;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        constexpr int total_out = UNROLL_R * ncols_dst;
+        if (tid < total_out) {
+            const int r = tid / ncols_dst;
+            const int j = tid % ncols_dst;
+            if (r0 + r < nrows) {
+                dst[(int64_t) j * stride_col_dst + (r0 + r)] =
+                    smem[r][j][0] + smem[r][j][1] + smem[r][j][2] + smem[r][j][3];
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // 4 wave64s cooperating on 1 row across K: gives 4x more waves/SIMD when nrows <= 512 (ffn_gate_inp [2048,256], index_q/k_proj)
 template <typename T, int ncols_dst, int nwarps_k>
 __launch_bounds__(64 * nwarps_k, 4)
@@ -809,6 +897,19 @@ void launch_mul_mat_vec_f_cuda(
                     x, y, dst, (int) ncols, (int) nrows, (int) stride_row, (int) stride_col_y, (int) stride_col_dst);
                 CUDA_CHECK(cudaGetLastError());
                 return;
+            }
+            if constexpr (std::is_same_v<T, nv_bfloat16>) {
+                if (ggml_hip_bf16_fullrow_enabled() && ncols == 2048 &&
+                        ((ncols_dst <= 4 && nrows > 256) || (ncols_dst >= 5 && nrows >= 1024))) {
+                    constexpr int unroll_r   = (ncols_dst == 5) ? 1 : 2;
+                    constexpr int min_blocks = (ncols_dst <= 4) ? 4 : 2;
+                    const int nblocks = (int) std::min<int64_t>(256, (nrows + unroll_r - 1) / unroll_r);
+                    mul_mat_vec_f_bf16_fullrow_k2048_wave64<ncols_dst, unroll_r, min_blocks>
+                        <<<dim3(nblocks, 1, 1), dim3(64, 4, 1), 0, stream>>>(
+                            x, y, dst, (int) nrows, (int) stride_row, (int) stride_col_y, (int) stride_col_dst);
+                    CUDA_CHECK(cudaGetLastError());
+                    return;
+                }
             }
             constexpr int nwarps_y = 4;
             const dim3 grid_dims((nrows + nwarps_y - 1) / nwarps_y, 1, 1);

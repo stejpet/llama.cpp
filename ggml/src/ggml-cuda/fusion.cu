@@ -2977,7 +2977,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
             node->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(node->src[1]) &&
             node->src[1]->ne[0] == node->src[0]->ne[0] &&
-            node->src[1]->ne[1] >= 1 && node->src[1]->ne[1] <= 8 &&
+            node->src[1]->ne[1] >= 1 &&
             node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1) {
         ggml_tensor * sc  = cgraph->nodes[i + 1];
         ggml_tensor * add = cgraph->nodes[i + 2];
@@ -2993,7 +2993,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_ADD }, { out_idx }) &&
                     ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out_idx, 1, res_base)) {
                 const float scale = ggml_get_op_params_f32(sc, 0);
-                if (ggml_cuda_mul_mat_vec_f16_lora_b_scale_add(*cuda_ctx, node->src[0], node->src[1], res_base, add, scale)) {
+                if (node->src[1]->ne[1] <= 8) {
+                    if (ggml_cuda_mul_mat_vec_f16_lora_b_scale_add(*cuda_ctx, node->src[0], node->src[1], res_base, add, scale)) {
+                        return 2;
+                    }
+                } else if (ggml_prec_get_acc(node) != GGML_PREC_F32 &&
+                        ggml_cuda_mul_mat_f16_lora_b_scale_add_vega(*cuda_ctx, node->src[0], node->src[1], res_base, add, scale)) {
                     return 2;
                 }
             }

@@ -257,6 +257,14 @@ static __global__ void reduce_splitk_out(const float * __restrict__ C_partial, d
 #endif
 
 #if defined(GGML_USE_HIP)
+static bool ggml_hip_gemm_kstagger_enabled() {
+    static const bool enabled = []() {
+        const char * e = getenv("GGML_HIP_GEMM_KSTAGGER");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return enabled;
+}
+
 static bool ggml_cuda_mul_mat_q8_0_f32_vega(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     static const bool enabled = []() {
@@ -292,31 +300,73 @@ static bool ggml_cuda_mul_mat_q8_0_f32_vega(
     const int64_t red_blocks = ((MN + 3) / 4 + 255) / 256;
 
     const int64_t tiles64 = ((M + 63) / 64) * ((N + 63) / 64);
-    if (((M <= 512 && K >= 4096) || (M <= 128 && K >= 1024)) && n_kb >= 32) {
+    if (ggml_hip_gemm_kstagger_enabled()) {
+        if (M >= 128 && M <= 512 && K >= 4096 && N >= 64 && n_kb >= 16) {
+            constexpr int SK = 4;
+            ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+            const dim3 grid((M + 127) / 128, (N + 63) / 64, SK);
+            gemm_q8_0_f32_tn_128x64x32_vega<SK, true><<<grid, 256, 0, stream>>>(
+                src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+            reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
+        } else if (M <= 128 && K >= 1024 && n_kb >= 16) {
+            constexpr int SK = 8;
+            ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+            const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
+            gemm_q8_0_f32_tn_64x64x32_vega<SK, true><<<grid, 256, 0, stream>>>(
+                src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+            reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
+        } else if (M >= 256 && M <= 512 && N >= 128 && K >= 1024 && n_kb >= 8) {
+            constexpr int SK = 2;
+            ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+            const dim3 grid((M + 127) / 128, (N + 63) / 64, SK);
+            gemm_q8_0_f32_tn_128x64x32_vega<SK, true><<<grid, 256, 0, stream>>>(
+                src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+            reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
+        } else if (((M <= 512 && K >= 4096) || (M <= 512 && tiles64 <= 32) || (N <= 64 && M <= 4096)) && K >= 1024 && n_kb >= 16) {
+            constexpr int SK = 4;
+            ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+            const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
+            gemm_q8_0_f32_tn_64x64x32_vega<SK, true><<<grid, 256, 0, stream>>>(
+                src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+            reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
+        } else if (M <= 512) {
+            const dim3 grid((M + 63) / 64, (N + 63) / 64, 1);
+            gemm_q8_0_f32_tn_64x64x32_vega<1, true><<<grid, 256, 0, stream>>>(
+                src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+        } else if (M >= 2048 && N >= 256 && K >= 1024) {
+            const dim3 grid((M + 127) / 128, (N + 127) / 128, 1);
+            gemm_q8_0_f32_tn_128x128x32_vega<true><<<grid, 512, 0, stream>>>(
+                src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+        } else {
+            const dim3 grid((M + 127) / 128, (N + 63) / 64, 1);
+            gemm_q8_0_f32_tn_128x64x32_vega<1, true><<<grid, 256, 0, stream>>>(
+                src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+        }
+    } else if (((M <= 512 && K >= 4096) || (M <= 128 && K >= 1024)) && n_kb >= 32) {
         constexpr int SK = 16;
         ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
         const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
-        gemm_q8_0_f32_tn_64x64x32_vega<SK><<<grid, 256, 0, stream>>>(
+        gemm_q8_0_f32_tn_64x64x32_vega<SK, false><<<grid, 256, 0, stream>>>(
             src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
         reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
     } else if (((M <= 512 && tiles64 <= 32) || (N <= 64 && M <= 4096)) && K >= 1024 && n_kb >= 16) {
         constexpr int SK = 4;
         ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
         const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
-        gemm_q8_0_f32_tn_64x64x32_vega<SK><<<grid, 256, 0, stream>>>(
+        gemm_q8_0_f32_tn_64x64x32_vega<SK, false><<<grid, 256, 0, stream>>>(
             src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
         reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
     } else if (M <= 512) {
         const dim3 grid((M + 63) / 64, (N + 63) / 64, 1);
-        gemm_q8_0_f32_tn_64x64x32_vega<1><<<grid, 256, 0, stream>>>(
+        gemm_q8_0_f32_tn_64x64x32_vega<1, false><<<grid, 256, 0, stream>>>(
             src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
     } else if (M >= 2048 && N >= 256 && K >= 1024) {
         const dim3 grid((M + 127) / 128, (N + 127) / 128, 1);
-        gemm_q8_0_f32_tn_128x128x32_vega<<<grid, 512, 0, stream>>>(
+        gemm_q8_0_f32_tn_128x128x32_vega<false><<<grid, 512, 0, stream>>>(
             src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
     } else {
         const dim3 grid((M + 127) / 128, (N + 63) / 64, 1);
-        gemm_q8_0_f32_tn_128x64x32_vega<<<grid, 256, 0, stream>>>(
+        gemm_q8_0_f32_tn_128x64x32_vega<1, false><<<grid, 256, 0, stream>>>(
             src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
     }
     return true;
@@ -344,12 +394,142 @@ bool ggml_cuda_mul_mat_q8_0_f32_vega_scaled(
     cudaStream_t stream = ctx.stream();
     const int64_t MN = M * N;
     const int64_t red_blocks = ((MN + 3) / 4 + 255) / 256;
-    constexpr int SK = 16;
-    ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
-    const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
-    gemm_q8_0_f32_tn_64x64x32_vega<SK><<<grid, 256, 0, stream>>>(
-        src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
-    reduce_splitk_out<SK, float, true><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN, scale);
+    if (ggml_hip_gemm_kstagger_enabled() && M >= 128 && N >= 64) {
+        constexpr int SK = 4;
+        ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+        const dim3 grid((M + 127) / 128, (N + 63) / 64, SK);
+        gemm_q8_0_f32_tn_128x64x32_vega<SK, true><<<grid, 256, 0, stream>>>(
+            src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+        reduce_splitk_out<SK, float, true><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN, scale);
+    } else if (ggml_hip_gemm_kstagger_enabled()) {
+        constexpr int SK = 16;
+        ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+        const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
+        gemm_q8_0_f32_tn_64x64x32_vega<SK, true><<<grid, 256, 0, stream>>>(
+            src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+        reduce_splitk_out<SK, float, true><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN, scale);
+    } else {
+        constexpr int SK = 16;
+        ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+        const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
+        gemm_q8_0_f32_tn_64x64x32_vega<SK, false><<<grid, 256, 0, stream>>>(
+            src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+        reduce_splitk_out<SK, float, true><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN, scale);
+    }
+    return true;
+}
+
+
+static bool ggml_hip_lora_prefill_fuse_enabled() {
+    static const bool enabled = []() {
+        const char * e = getenv("GGML_HIP_LORA_PREFILL_FUSE");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return enabled;
+}
+
+static bool ggml_cuda_mul_mat_f16_f32_vega_lora_a(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (!ggml_hip_lora_prefill_fuse_enabled()) return false;
+    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_VEGA) return false;
+    if (src0->type != GGML_TYPE_F16 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    const int64_t K = src0->ne[0], M = src0->ne[1], N = src1->ne[1];
+    if (K < 512 || (K & 31) != 0 || M < 1 || M > 128 || N <= 8) return false;
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
+    if ((((uintptr_t) src0->data | (uintptr_t) src1->data) & 15) != 0) return false;
+
+    cudaStream_t stream = ctx.stream();
+    const int64_t MN = M * N;
+    const int64_t red_blocks = ((MN + 3) / 4 + 255) / 256;
+
+    if (M <= 64 && (K & 63) == 0) {
+        const int n_kb64 = (int) (K >> 6);
+        const int64_t tiles32 = ((M + 31) / 32) * ((N + 31) / 32);
+        if (tiles32 <= 32 && n_kb64 >= 64) {
+            constexpr int SK = 16;
+            ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+            const dim3 grid((M + 31) / 32, (N + 31) / 32, SK);
+            gemm_f16_f32_tn_32x32x64_wide_vega<SK><<<grid, 256, 0, stream>>>(
+                src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+            reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
+        } else if (tiles32 <= 64 && n_kb64 >= 16) {
+            constexpr int SK = 8;
+            ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+            const dim3 grid((M + 31) / 32, (N + 31) / 32, SK);
+            gemm_f16_f32_tn_32x32x64_wide_vega<SK><<<grid, 256, 0, stream>>>(
+                src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+            reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
+        } else if (tiles32 <= 128 && n_kb64 >= 8) {
+            constexpr int SK = 4;
+            ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+            const dim3 grid((M + 31) / 32, (N + 31) / 32, SK);
+            gemm_f16_f32_tn_32x32x64_wide_vega<SK><<<grid, 256, 0, stream>>>(
+                src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+            reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
+        } else {
+            const dim3 grid((M + 31) / 32, (N + 31) / 32, 1);
+            gemm_f16_f32_tn_32x32x64_wide_vega<1><<<grid, 256, 0, stream>>>(
+                src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+        }
+        return true;
+    }
+
+    const int n_kb = (int) (K >> 5);
+    const int64_t tiles64 = ((M + 63) / 64) * ((N + 63) / 64);
+
+    if (tiles64 <= 16 && n_kb >= 16) {
+        constexpr int SK = 8;
+        ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+        const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
+        gemm_f16_f32_tn_64x64x32_vega<SK><<<grid, 256, 0, stream>>>(
+            src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+        reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
+    } else if (tiles64 <= 64 && n_kb >= 16) {
+        constexpr int SK = 4;
+        ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+        const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
+        gemm_f16_f32_tn_64x64x32_vega<SK><<<grid, 256, 0, stream>>>(
+            src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+        reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
+    } else {
+        const dim3 grid((M + 63) / 64, (N + 63) / 64, 1);
+        gemm_f16_f32_tn_64x64x32_vega<1><<<grid, 256, 0, stream>>>(
+            src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+    }
+    return true;
+}
+
+bool ggml_cuda_mul_mat_f16_lora_b_scale_add_vega(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * lora_b,
+        const ggml_tensor * tmp,
+        const ggml_tensor * res_base,
+        ggml_tensor       * dst,
+        const float         scale) {
+    if (!ggml_hip_lora_prefill_fuse_enabled()) return false;
+    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_VEGA) return false;
+    if (lora_b->type != GGML_TYPE_F16 || tmp->type != GGML_TYPE_F32 ||
+            res_base->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    const int64_t r = lora_b->ne[0], M = lora_b->ne[1], N = tmp->ne[1];
+    if (r < 1 || r > 128 || M < 1 || N <= 8 || tmp->ne[0] != r) return false;
+    if (lora_b->ne[2] != 1 || lora_b->ne[3] != 1 || tmp->ne[2] != 1 || tmp->ne[3] != 1) return false;
+    if (!ggml_is_contiguous(lora_b) || !ggml_is_contiguous(tmp) ||
+            !ggml_is_contiguous(res_base) || !ggml_is_contiguous(dst)) return false;
+
+    const dim3 grid((M + 63) / 64, (N + 63) / 64, 1);
+    const bool r_mult8 = ((r & 7) == 0) && ((((uintptr_t) lora_b->data | (uintptr_t) tmp->data) & 15) == 0);
+    if (r_mult8) {
+        gemm_f16_f32_lora_b_scale_add_64x64_vega<true><<<grid, 256, 0, ctx.stream()>>>(
+            (const half *) lora_b->data, (const float *) tmp->data,
+            (const float *) res_base->data, (float *) dst->data,
+            (int) M, (int) N, (int) r, scale);
+    } else {
+        gemm_f16_f32_lora_b_scale_add_64x64_vega<false><<<grid, 256, 0, ctx.stream()>>>(
+            (const half *) lora_b->data, (const float *) tmp->data,
+            (const float *) res_base->data, (float *) dst->data,
+            (int) M, (int) N, (int) r, scale);
+    }
     return true;
 }
 
@@ -374,21 +554,22 @@ static bool ggml_cuda_mul_mat_bf16_f32_vega(
     const int64_t red_blocks = ((MN + 3) / 4 + 255) / 256;
     const int64_t tiles64 = ((M + 63) / 64) * ((N + 63) / 64);
 
+    const bool stag = ggml_hip_gemm_kstagger_enabled();
     if (M >= 2048 && N >= 128 && K >= 1024) {
         const dim3 grid((M + 127) / 128, (N + 127) / 128, 1);
-        gemm_bf16_f32_tn_128x128x32_vega<<<grid, 512, 0, stream>>>(
-            src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+        if (stag) gemm_bf16_f32_tn_128x128x32_vega<true><<<grid, 512, 0, stream>>>(src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+        else      gemm_bf16_f32_tn_128x128x32_vega<false><<<grid, 512, 0, stream>>>(src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
     } else if (tiles64 <= 64 && K >= 1024 && n_kb >= 16) {
         constexpr int SK = 4;
         ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
         const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
-        gemm_bf16_f32_tn_64x64x32_vega<SK><<<grid, 256, 0, stream>>>(
-            src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+        if (stag) gemm_bf16_f32_tn_64x64x32_vega<SK, true><<<grid, 256, 0, stream>>>(src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+        else      gemm_bf16_f32_tn_64x64x32_vega<SK, false><<<grid, 256, 0, stream>>>(src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
         reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
     } else {
         const dim3 grid((M + 63) / 64, (N + 63) / 64, 1);
-        gemm_bf16_f32_tn_64x64x32_vega<1><<<grid, 256, 0, stream>>>(
-            src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+        if (stag) gemm_bf16_f32_tn_64x64x32_vega<1, true><<<grid, 256, 0, stream>>>(src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+        else      gemm_bf16_f32_tn_64x64x32_vega<1, false><<<grid, 256, 0, stream>>>(src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
     }
     return true;
 }
@@ -414,17 +595,18 @@ static bool ggml_cuda_mul_mat_f32_f32_vega(
     const int64_t red_blocks = ((MN + 3) / 4 + 255) / 256;
     const int64_t tiles64 = ((M + 63) / 64) * ((N + 63) / 64);
 
+    const bool stag = ggml_hip_gemm_kstagger_enabled();
     if (tiles64 <= 64 && n_kb >= 16) {
         constexpr int SK = 4;
         ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
         const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
-        gemm_f32_f32_tn_64x64x16_vega<SK><<<grid, 256, 0, stream>>>(
-            (const float *) src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+        if (stag) gemm_f32_f32_tn_64x64x16_vega<SK, true><<<grid, 256, 0, stream>>>((const float *) src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+        else      gemm_f32_f32_tn_64x64x16_vega<SK, false><<<grid, 256, 0, stream>>>((const float *) src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
         reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
     } else {
         const dim3 grid((M + 63) / 64, (N + 63) / 64, 1);
-        gemm_f32_f32_tn_64x64x16_vega<1><<<grid, 256, 0, stream>>>(
-            (const float *) src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+        if (stag) gemm_f32_f32_tn_64x64x16_vega<1, true><<<grid, 256, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+        else      gemm_f32_f32_tn_64x64x16_vega<1, false><<<grid, 256, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
     }
     return true;
 }
@@ -945,6 +1127,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (!scale_fold && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             ne11 > 32 &&
             ggml_cuda_mul_mat_f32_f32_vega(ctx, src0, src1, dst)) {
+        return false;
+    }
+    if (!scale_fold && src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_prec_get_acc(dst) != GGML_PREC_F32 && ne11 > 8 &&
+            ggml_cuda_mul_mat_f16_f32_vega_lora_a(ctx, src0, src1, dst)) {
         return false;
     }
 #endif
