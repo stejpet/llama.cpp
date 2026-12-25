@@ -285,6 +285,14 @@ static __global__ void reduce_splitk_rows_f32(
     *reinterpret_cast<float4 *>(C + off) = sum;
 }
 
+static bool ggml_hip_q8_128_v2_enabled() {
+    static const bool enabled = []() {
+        const char * v = getenv("GGML_HIP_Q8_128_V2");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
 static bool ggml_hip_hc_down_split_enabled() {
     static const bool enabled = []() {
         const char * e = getenv("GGML_HIP_HC_DOWN_SPLIT");
@@ -345,8 +353,18 @@ static bool ggml_cuda_mul_mat_q8_0_f32_vega(
             const int M_tail = (int) (M - M_main);
             ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
             const dim3 grid(M_main / 128, (N + 127) / 128, SK);
-            gemm_q8_0_f32_tn_128x128x32_splitk_vega<SK, true><<<grid, 512, 0, stream>>>(
-                src0->data, (const float *) src1->data, c_part.get(), M_main, (int) M, (int) N, (int) K);
+            if (ggml_hip_q8_128_v2_enabled()) {
+                if ((N & 127) == 0) {
+                    gemm_q8_0_f32_tn_128x128x32_splitk_v2_vega<SK, true><<<grid, 512, 0, stream>>>(
+                        src0->data, (const float *) src1->data, c_part.get(), M_main, (int) M, (int) N, (int) K);
+                } else {
+                    gemm_q8_0_f32_tn_128x128x32_splitk_v2_vega<SK, false><<<grid, 512, 0, stream>>>(
+                        src0->data, (const float *) src1->data, c_part.get(), M_main, (int) M, (int) N, (int) K);
+                }
+            } else {
+                gemm_q8_0_f32_tn_128x128x32_splitk_vega<SK, true><<<grid, 512, 0, stream>>>(
+                    src0->data, (const float *) src1->data, c_part.get(), M_main, (int) M, (int) N, (int) K);
+            }
             const int64_t rb_main = (((int64_t) (M_main >> 2) * N) + 255) / 256;
             reduce_splitk_rows_f32<SK, false><<<rb_main, 256, 0, stream>>>(
                 c_part.get(), (float *) dst->data, M_main, (int) M, (int) N);
@@ -370,8 +388,18 @@ static bool ggml_cuda_mul_mat_q8_0_f32_vega(
             constexpr int SK = 4;
             ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
             const dim3 grid((M + 127) / 128, (N + 127) / 128, SK);
-            gemm_q8_0_f32_tn_128x128x32_splitk_vega<SK, true><<<grid, 512, 0, stream>>>(
-                src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) M, (int) N, (int) K);
+            if (ggml_hip_q8_128_v2_enabled()) {
+                if ((N & 127) == 0) {
+                    gemm_q8_0_f32_tn_128x128x32_splitk_v2_vega<SK, true><<<grid, 512, 0, stream>>>(
+                        src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) M, (int) N, (int) K);
+                } else {
+                    gemm_q8_0_f32_tn_128x128x32_splitk_v2_vega<SK, false><<<grid, 512, 0, stream>>>(
+                        src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) M, (int) N, (int) K);
+                }
+            } else {
+                gemm_q8_0_f32_tn_128x128x32_splitk_vega<SK, true><<<grid, 512, 0, stream>>>(
+                    src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) M, (int) N, (int) K);
+            }
             reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
         } else if (M >= 256 && M <= 512 && N >= 128 && K >= 1024 && n_kb >= 8) {
             constexpr int SK = 2;
@@ -393,8 +421,18 @@ static bool ggml_cuda_mul_mat_q8_0_f32_vega(
                 src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
         } else if (M >= 2048 && N >= 256 && K >= 512) {
             const dim3 grid((M + 127) / 128, (N + 127) / 128, 1);
-            gemm_q8_0_f32_tn_128x128x32_vega<true><<<grid, 512, 0, stream>>>(
-                src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+            if (ggml_hip_q8_128_v2_enabled()) {
+                if (((M & 127) == 0) && ((N & 127) == 0)) {
+                    gemm_q8_0_f32_tn_128x128x32_v2_vega<true><<<grid, 512, 0, stream>>>(
+                        src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+                } else {
+                    gemm_q8_0_f32_tn_128x128x32_v2_vega<false><<<grid, 512, 0, stream>>>(
+                        src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+                }
+            } else {
+                gemm_q8_0_f32_tn_128x128x32_vega<true><<<grid, 512, 0, stream>>>(
+                    src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
+            }
         } else {
             const dim3 grid((M + 127) / 128, (N + 63) / 64, 1);
             gemm_q8_0_f32_tn_128x64x32_vega<1, true><<<grid, 256, 0, stream>>>(
@@ -471,7 +509,15 @@ bool ggml_cuda_mul_mat_q8_0_f32_gu_swiglu_vega(
     float * cu = c_part.get() + (size_t) SK * (size_t) MN;
     const dim3 grid(2 * nM, nN, SK);
     const bool stag = ggml_hip_gemm_kstagger_enabled();
-    if (stag) {
+    if (stag && ggml_hip_q8_128_v2_enabled()) {
+        if (((M & 127) == 0) && ((N & 127) == 0)) {
+            gemm_q8_0_f32_tn_128x128x32_gu_splitk_v2_vega<SK, true><<<grid, 512, 0, stream>>>(
+                w_gate->data, w_up->data, (const float *) src1->data, cg, cu, (int) M, (int) N, (int) K);
+        } else {
+            gemm_q8_0_f32_tn_128x128x32_gu_splitk_v2_vega<SK, false><<<grid, 512, 0, stream>>>(
+                w_gate->data, w_up->data, (const float *) src1->data, cg, cu, (int) M, (int) N, (int) K);
+        }
+    } else if (stag) {
         gemm_q8_0_f32_tn_128x128x32_gu_splitk_vega<SK, true><<<grid, 512, 0, stream>>>(
             w_gate->data, w_up->data, (const float *) src1->data, cg, cu, (int) M, (int) N, (int) K);
     } else {
@@ -510,8 +556,18 @@ bool ggml_cuda_mul_mat_q8_0_f32_vega_scaled(
         const int M_tail = (int) (M - M_main);
         ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
         const dim3 grid(M_main / 128, (N + 127) / 128, SK);
-        gemm_q8_0_f32_tn_128x128x32_splitk_vega<SK, true><<<grid, 512, 0, stream>>>(
-            src0->data, (const float *) src1->data, c_part.get(), M_main, (int) M, (int) N, (int) K);
+        if (ggml_hip_q8_128_v2_enabled()) {
+            if ((N & 127) == 0) {
+                gemm_q8_0_f32_tn_128x128x32_splitk_v2_vega<SK, true><<<grid, 512, 0, stream>>>(
+                    src0->data, (const float *) src1->data, c_part.get(), M_main, (int) M, (int) N, (int) K);
+            } else {
+                gemm_q8_0_f32_tn_128x128x32_splitk_v2_vega<SK, false><<<grid, 512, 0, stream>>>(
+                    src0->data, (const float *) src1->data, c_part.get(), M_main, (int) M, (int) N, (int) K);
+            }
+        } else {
+            gemm_q8_0_f32_tn_128x128x32_splitk_vega<SK, true><<<grid, 512, 0, stream>>>(
+                src0->data, (const float *) src1->data, c_part.get(), M_main, (int) M, (int) N, (int) K);
+        }
         const int64_t rb_main = (((int64_t) (M_main >> 2) * N) + 255) / 256;
         reduce_splitk_rows_f32<SK, true><<<rb_main, 256, 0, stream>>>(
             c_part.get(), (float *) dst->data, M_main, (int) M, (int) N, scale);

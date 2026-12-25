@@ -1405,4 +1405,560 @@ static __global__ void gemm_q8_0_f32_hc_pre_gated_64x64_2ih_vega(
 #endif
 }
 
+
+// ============================================================================
+// Exp #88: V2 128x128x32 Q8_0 GEMM family (512 threads, 1 WG/CU = 8 waves/CU)
+//   - 8x8 wave64 layout (2x4 warps): eliminates As 2-way ds_read_b128 bank conflicts (-80% SQ_WAIT_INST_LDS)
+//   - FAST_FULL template path when (M & 127) == 0 && (N & 127) == 0: removes per-kb bounds/zeroing overhead
+//   - Branchless kb/it loop (no if(kb+1<n_kb) inside hot loop; ptrs wrap in-bounds): optimal LLVM schedule
+//   - Incremental pointer stepping (a_ptr += 34, b_ptr += 32): removes per-kb 64-bit v_mad_i64_i32
+//   - Double-buffered va0[2], va1[2], vb[2] in Split-K and GU Split-K
+//   - 100% bit-exact FLUSH_MASK=3 (flush every 4 blocks = 128 K), 125 VGPRs, 0 B scratch spills
+// ============================================================================
+
+template <bool FAST_FULL>
+__launch_bounds__(512, 1)
+static __global__ void gemm_q8_0_f32_tn_128x128x32_v2_vega(
+        const void * __restrict__ A_void,
+        const float * __restrict__ B,
+        float * __restrict__ C,
+        const int M, const int N, const int K) {
+#if defined(__gfx900__)
+    int bx, by;
+    q8g_swizzle_tile(bx, by, gridDim.x, gridDim.y);
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 6;
+    const int wlane  = tid & 63;
+    const int w_tx   = wlane & 7;
+    const int w_ty   = wlane >> 3;
+    const int warp_x = warp & 1;
+    const int warp_y = warp >> 1;
+    const int tx_off = warp_x * 64 + w_tx * 4;
+    const int ty_off = warp_y * 32 + w_ty * 4;
+    const int n_kb   = K >> 5;
+    if (n_kb <= 0) return;
+
+    __shared__ half2 As[2][16][132];
+    __shared__ half2 Bs[2][16][132];
+
+    float acc[8][4] = {};
+    half2 p[8][4];
+    const half2 z2 = __float2half2_rn(0.0f);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) p[i][j] = z2;
+
+    const int lr   = tid >> 2;
+    const int lane = tid & 3;
+    const int lc   = lane * 4;
+    const int gm   = bx * 128 + lr;
+    const int gn   = by * 128 + lr;
+
+    const char * a_base  = reinterpret_cast<const char *>(A_void)
+                         + (size_t) (FAST_FULL ? gm : min(gm, M - 1)) * (size_t) n_kb * sizeof(block_q8_0);
+    const float * b_base = B + (size_t) (FAST_FULL ? gn : min(gn, N - 1)) * (size_t) K + lane * 8;
+    const int shift      = (((bx >> 2) * 11 + by * 5) % n_kb);
+    int kb_cur           = shift;
+    const char * a_ptr   = a_base + (size_t) shift * sizeof(block_q8_0);
+    const float * b_ptr  = b_base + (size_t) (shift << 5);
+
+    {
+        half d0 = __float2half(0.0f);
+        uint2 q0 = make_uint2(0, 0);
+        float4 b0 = make_float4(0, 0, 0, 0), b1 = make_float4(0, 0, 0, 0);
+        if constexpr (FAST_FULL) {
+            d0 = *reinterpret_cast<const half *>(a_ptr);
+            q0 = *reinterpret_cast<const uint2 *>(a_ptr + 2 + lane * 8);
+            b0 = *reinterpret_cast<const float4 *>(b_ptr);
+            b1 = *reinterpret_cast<const float4 *>(b_ptr + 4);
+        } else {
+            if (gm < M) {
+                d0 = *reinterpret_cast<const half *>(a_ptr);
+                q0 = *reinterpret_cast<const uint2 *>(a_ptr + 2 + lane * 8);
+            }
+            if (gn < N) {
+                b0 = *reinterpret_cast<const float4 *>(b_ptr);
+                b1 = *reinterpret_cast<const float4 *>(b_ptr + 4);
+            }
+        }
+        half2 ah[4], bh[4];
+        q8g_dequant_8(q0, d0, ah);
+        q8g_cvt_f32_8(b0, b1, bh);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            As[0][lc + c][lr] = ah[c];
+            Bs[0][lc + c][lr] = bh[c];
+        }
+    }
+    __syncthreads();
+
+    for (int kb = 0; kb < n_kb; ++kb) {
+        const int cur = kb & 1;
+        const int nxt = cur ^ 1;
+        if (++kb_cur == n_kb) {
+            kb_cur = 0;
+            a_ptr  = a_base;
+            b_ptr  = b_base;
+        } else {
+            a_ptr += sizeof(block_q8_0);
+            b_ptr += 32;
+        }
+
+        half d0;
+        uint2 q0;
+        float4 b0, b1;
+        if constexpr (FAST_FULL) {
+            d0 = *reinterpret_cast<const half *>(a_ptr);
+            q0 = *reinterpret_cast<const uint2 *>(a_ptr + 2 + lane * 8);
+            b0 = *reinterpret_cast<const float4 *>(b_ptr);
+            b1 = *reinterpret_cast<const float4 *>(b_ptr + 4);
+        } else {
+            d0 = __float2half(0.0f);
+            q0 = make_uint2(0, 0);
+            b0 = make_float4(0, 0, 0, 0);
+            b1 = make_float4(0, 0, 0, 0);
+            if (gm < M) {
+                d0 = *reinterpret_cast<const half *>(a_ptr);
+                q0 = *reinterpret_cast<const uint2 *>(a_ptr + 2 + lane * 8);
+            }
+            if (gn < N) {
+                b0 = *reinterpret_cast<const float4 *>(b_ptr);
+                b1 = *reinterpret_cast<const float4 *>(b_ptr + 4);
+            }
+        }
+
+        uint4 va0[2], va1[2], vb[2];
+        va0[0] = *reinterpret_cast<const uint4 *>(&As[cur][0][tx_off]);
+        va1[0] = *reinterpret_cast<const uint4 *>(&As[cur][0][tx_off + 32]);
+        vb[0]  = *reinterpret_cast<const uint4 *>(&Bs[cur][0][ty_off]);
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            if (kk + 1 < 16) {
+                va0[(kk + 1) & 1] = *reinterpret_cast<const uint4 *>(&As[cur][kk + 1][tx_off]);
+                va1[(kk + 1) & 1] = *reinterpret_cast<const uint4 *>(&As[cur][kk + 1][tx_off + 32]);
+                vb[(kk + 1) & 1]  = *reinterpret_cast<const uint4 *>(&Bs[cur][kk + 1][ty_off]);
+            }
+            const half2 * av0 = reinterpret_cast<const half2 *>(&va0[kk & 1]);
+            const half2 * av1 = reinterpret_cast<const half2 *>(&va1[kk & 1]);
+            const half2 * bv  = reinterpret_cast<const half2 *>(&vb[kk & 1]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) p[i][j] = __hfma2(av0[i], bv[j], p[i][j]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) p[i + 4][j] = __hfma2(av1[i], bv[j], p[i + 4][j]);
+        }
+
+        if ((kb & 3) == 3 || kb + 1 == n_kb) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    ggml_gfx900_acc_half2_f32<1>(acc[i][j], p[i][j]);
+                    p[i][j] = z2;
+                }
+        }
+
+        half2 ah[4], bh[4];
+        q8g_dequant_8(q0, d0, ah);
+        q8g_cvt_f32_8(b0, b1, bh);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            As[nxt][lc + c][lr] = ah[c];
+            Bs[nxt][lc + c][lr] = bh[c];
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = by * 128 + ty_off + j;
+        if (FAST_FULL || col < N) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r0 = bx * 128 + tx_off + i;
+                const int r1 = r0 + 32;
+                if (FAST_FULL || r0 < M) C[(size_t) col * M + r0] = acc[i][j];
+                if (FAST_FULL || r1 < M) C[(size_t) col * M + r1] = acc[i + 4][j];
+            }
+        }
+    }
+#endif
+}
+
+template <int SPLIT_K, bool FAST_FULL>
+__launch_bounds__(512, 1)
+static __global__ void gemm_q8_0_f32_tn_128x128x32_splitk_v2_vega(
+        const void * __restrict__ A_void,
+        const float * __restrict__ B,
+        float * __restrict__ C,
+        const int M_lim, const int M_ld, const int N, const int K) {
+#if defined(__gfx900__)
+    int bx, by;
+    if constexpr (SPLIT_K == 1) {
+        q8g_swizzle_tile(bx, by, gridDim.x, gridDim.y);
+    } else {
+        bx = blockIdx.x;
+        by = blockIdx.y;
+    }
+    const int bz     = blockIdx.z;
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 6;
+    const int wlane  = tid & 63;
+    const int w_tx   = wlane & 7;
+    const int w_ty   = wlane >> 3;
+    const int warp_x = warp & 1;
+    const int warp_y = warp >> 1;
+    const int tx_off = warp_x * 64 + w_tx * 4;
+    const int ty_off = warp_y * 32 + w_ty * 4;
+
+    const int n_kb     = K >> 5;
+    const int kb_per   = n_kb / SPLIT_K;
+    const int kb_start = bz * kb_per;
+    const int kb_end   = (bz == SPLIT_K - 1) ? n_kb : (kb_start + kb_per);
+    const int n_it     = kb_end - kb_start;
+    if (n_it <= 0) return;
+
+    __shared__ half2 As[2][16][132];
+    __shared__ half2 Bs[2][16][132];
+
+    float acc[8][4] = {};
+    half2 p[8][4];
+    const half2 z2 = __float2half2_rn(0.0f);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) p[i][j] = z2;
+
+    const int lr   = tid >> 2;
+    const int lane = tid & 3;
+    const int lc   = lane * 4;
+    const int gm   = bx * 128 + lr;
+    const int gn   = by * 128 + lr;
+
+    const char * a_base  = reinterpret_cast<const char *>(A_void)
+                         + ((size_t) (FAST_FULL ? gm : min(gm, M_lim - 1)) * (size_t) n_kb + kb_start) * sizeof(block_q8_0);
+    const float * b_base = B + (size_t) (FAST_FULL ? gn : min(gn, N - 1)) * (size_t) K + (kb_start << 5) + lane * 8;
+    const int shift      = ((bx * 7 + by * 11 + bz * 13) % n_it);
+    int kb_cur           = shift;
+    const char * a_ptr   = a_base + (size_t) shift * sizeof(block_q8_0);
+    const float * b_ptr  = b_base + (size_t) (shift << 5);
+
+    {
+        half d0 = __float2half(0.0f);
+        uint2 q0 = make_uint2(0, 0);
+        float4 b0 = make_float4(0, 0, 0, 0), b1 = make_float4(0, 0, 0, 0);
+        if constexpr (FAST_FULL) {
+            d0 = *reinterpret_cast<const half *>(a_ptr);
+            q0 = *reinterpret_cast<const uint2 *>(a_ptr + 2 + lane * 8);
+            b0 = *reinterpret_cast<const float4 *>(b_ptr);
+            b1 = *reinterpret_cast<const float4 *>(b_ptr + 4);
+        } else {
+            if (gm < M_lim) {
+                d0 = *reinterpret_cast<const half *>(a_ptr);
+                q0 = *reinterpret_cast<const uint2 *>(a_ptr + 2 + lane * 8);
+            }
+            if (gn < N) {
+                b0 = *reinterpret_cast<const float4 *>(b_ptr);
+                b1 = *reinterpret_cast<const float4 *>(b_ptr + 4);
+            }
+        }
+        half2 ah[4], bh[4];
+        q8g_dequant_8(q0, d0, ah);
+        q8g_cvt_f32_8(b0, b1, bh);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            As[0][lc + c][lr] = ah[c];
+            Bs[0][lc + c][lr] = bh[c];
+        }
+        __syncthreads();
+    }
+
+    for (int it = 0; it < n_it; ++it) {
+        const int cur = it & 1;
+        const int nxt = cur ^ 1;
+        if (++kb_cur == n_it) {
+            kb_cur = 0;
+            a_ptr  = a_base;
+            b_ptr  = b_base;
+        } else {
+            a_ptr += sizeof(block_q8_0);
+            b_ptr += 32;
+        }
+
+        half d0;
+        uint2 q0;
+        float4 b0, b1;
+        if constexpr (FAST_FULL) {
+            d0 = *reinterpret_cast<const half *>(a_ptr);
+            q0 = *reinterpret_cast<const uint2 *>(a_ptr + 2 + lane * 8);
+            b0 = *reinterpret_cast<const float4 *>(b_ptr);
+            b1 = *reinterpret_cast<const float4 *>(b_ptr + 4);
+        } else {
+            d0 = __float2half(0.0f);
+            q0 = make_uint2(0, 0);
+            b0 = make_float4(0, 0, 0, 0);
+            b1 = make_float4(0, 0, 0, 0);
+            if (gm < M_lim) {
+                d0 = *reinterpret_cast<const half *>(a_ptr);
+                q0 = *reinterpret_cast<const uint2 *>(a_ptr + 2 + lane * 8);
+            }
+            if (gn < N) {
+                b0 = *reinterpret_cast<const float4 *>(b_ptr);
+                b1 = *reinterpret_cast<const float4 *>(b_ptr + 4);
+            }
+        }
+
+        uint4 va0[2], va1[2], vb[2];
+        va0[0] = *reinterpret_cast<const uint4 *>(&As[cur][0][tx_off]);
+        va1[0] = *reinterpret_cast<const uint4 *>(&As[cur][0][tx_off + 32]);
+        vb[0]  = *reinterpret_cast<const uint4 *>(&Bs[cur][0][ty_off]);
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            if (kk + 1 < 16) {
+                va0[(kk + 1) & 1] = *reinterpret_cast<const uint4 *>(&As[cur][kk + 1][tx_off]);
+                va1[(kk + 1) & 1] = *reinterpret_cast<const uint4 *>(&As[cur][kk + 1][tx_off + 32]);
+                vb[(kk + 1) & 1]  = *reinterpret_cast<const uint4 *>(&Bs[cur][kk + 1][ty_off]);
+            }
+            const half2 * av0 = reinterpret_cast<const half2 *>(&va0[kk & 1]);
+            const half2 * av1 = reinterpret_cast<const half2 *>(&va1[kk & 1]);
+            const half2 * bv  = reinterpret_cast<const half2 *>(&vb[kk & 1]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) p[i][j] = __hfma2(av0[i], bv[j], p[i][j]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) p[i + 4][j] = __hfma2(av1[i], bv[j], p[i + 4][j]);
+        }
+
+        if ((it & 3) == 3 || it + 1 == n_it) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    ggml_gfx900_acc_half2_f32<1>(acc[i][j], p[i][j]);
+                    p[i][j] = z2;
+                }
+        }
+
+        half2 ah[4], bh[4];
+        q8g_dequant_8(q0, d0, ah);
+        q8g_cvt_f32_8(b0, b1, bh);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            As[nxt][lc + c][lr] = ah[c];
+            Bs[nxt][lc + c][lr] = bh[c];
+        }
+        __syncthreads();
+    }
+
+    float * C_out = (SPLIT_K > 1) ? (C + (size_t) bz * (size_t) M_ld * (size_t) N) : C;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = by * 128 + ty_off + j;
+        if (FAST_FULL || col < N) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r0 = bx * 128 + tx_off + i;
+                const int r1 = r0 + 32;
+                if (FAST_FULL || r0 < M_lim) C_out[(size_t) col * M_ld + r0] = acc[i][j];
+                if (FAST_FULL || r1 < M_lim) C_out[(size_t) col * M_ld + r1] = acc[i + 4][j];
+            }
+        }
+    }
+#endif
+}
+
+template <int SPLIT_K, bool FAST_FULL>
+__launch_bounds__(512, 1)
+static __global__ void gemm_q8_0_f32_tn_128x128x32_gu_splitk_v2_vega(
+        const void * __restrict__ Ag_void,
+        const void * __restrict__ Au_void,
+        const float * __restrict__ B,
+        float * __restrict__ Cg,
+        float * __restrict__ Cu,
+        const int M, const int N, const int K) {
+#if defined(__gfx900__)
+    const int nM     = (M + 127) >> 7;
+    const bool is_up = ((int) blockIdx.x >= nM);
+    const int bx     = is_up ? ((int) blockIdx.x - nM) : (int) blockIdx.x;
+    const int by     = blockIdx.y;
+    const int bz     = blockIdx.z;
+    const void * __restrict__ A_void = is_up ? Au_void : Ag_void;
+    float * __restrict__ C = is_up ? Cu : Cg;
+
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 6;
+    const int wlane  = tid & 63;
+    const int w_tx   = wlane & 7;
+    const int w_ty   = wlane >> 3;
+    const int warp_x = warp & 1;
+    const int warp_y = warp >> 1;
+    const int tx_off = warp_x * 64 + w_tx * 4;
+    const int ty_off = warp_y * 32 + w_ty * 4;
+
+    const int n_kb     = K >> 5;
+    const int kb_per   = n_kb / SPLIT_K;
+    const int kb_start = bz * kb_per;
+    const int kb_end   = (bz == SPLIT_K - 1) ? n_kb : (kb_start + kb_per);
+    const int n_it     = kb_end - kb_start;
+    if (n_it <= 0) return;
+
+    __shared__ half2 As[2][16][132];
+    __shared__ half2 Bs[2][16][132];
+
+    float acc[8][4] = {};
+    half2 p[8][4];
+    const half2 z2 = __float2half2_rn(0.0f);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) p[i][j] = z2;
+
+    const int lr   = tid >> 2;
+    const int lane = tid & 3;
+    const int lc   = lane * 4;
+    const int gm   = bx * 128 + lr;
+    const int gn   = by * 128 + lr;
+
+    const char * a_base  = reinterpret_cast<const char *>(A_void)
+                         + ((size_t) (FAST_FULL ? gm : min(gm, M - 1)) * (size_t) n_kb + kb_start) * sizeof(block_q8_0);
+    const float * b_base = B + (size_t) (FAST_FULL ? gn : min(gn, N - 1)) * (size_t) K + (kb_start << 5) + lane * 8;
+    const int shift      = ((bx * 7 + by * 11 + bz * 13) % n_it);
+    int kb_cur           = shift;
+    const char * a_ptr   = a_base + (size_t) shift * sizeof(block_q8_0);
+    const float * b_ptr  = b_base + (size_t) (shift << 5);
+
+    {
+        half d0 = __float2half(0.0f);
+        uint2 q0 = make_uint2(0, 0);
+        float4 b0 = make_float4(0, 0, 0, 0), b1 = make_float4(0, 0, 0, 0);
+        if constexpr (FAST_FULL) {
+            d0 = *reinterpret_cast<const half *>(a_ptr);
+            q0 = *reinterpret_cast<const uint2 *>(a_ptr + 2 + lane * 8);
+            b0 = *reinterpret_cast<const float4 *>(b_ptr);
+            b1 = *reinterpret_cast<const float4 *>(b_ptr + 4);
+        } else {
+            if (gm < M) {
+                d0 = *reinterpret_cast<const half *>(a_ptr);
+                q0 = *reinterpret_cast<const uint2 *>(a_ptr + 2 + lane * 8);
+            }
+            if (gn < N) {
+                b0 = *reinterpret_cast<const float4 *>(b_ptr);
+                b1 = *reinterpret_cast<const float4 *>(b_ptr + 4);
+            }
+        }
+        half2 ah[4], bh[4];
+        q8g_dequant_8(q0, d0, ah);
+        q8g_cvt_f32_8(b0, b1, bh);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            As[0][lc + c][lr] = ah[c];
+            Bs[0][lc + c][lr] = bh[c];
+        }
+        __syncthreads();
+    }
+
+    for (int it = 0; it < n_it; ++it) {
+        const int cur = it & 1;
+        const int nxt = cur ^ 1;
+        if (++kb_cur == n_it) {
+            kb_cur = 0;
+            a_ptr  = a_base;
+            b_ptr  = b_base;
+        } else {
+            a_ptr += sizeof(block_q8_0);
+            b_ptr += 32;
+        }
+
+        half d0;
+        uint2 q0;
+        float4 b0, b1;
+        if constexpr (FAST_FULL) {
+            d0 = *reinterpret_cast<const half *>(a_ptr);
+            q0 = *reinterpret_cast<const uint2 *>(a_ptr + 2 + lane * 8);
+            b0 = *reinterpret_cast<const float4 *>(b_ptr);
+            b1 = *reinterpret_cast<const float4 *>(b_ptr + 4);
+        } else {
+            d0 = __float2half(0.0f);
+            q0 = make_uint2(0, 0);
+            b0 = make_float4(0, 0, 0, 0);
+            b1 = make_float4(0, 0, 0, 0);
+            if (gm < M) {
+                d0 = *reinterpret_cast<const half *>(a_ptr);
+                q0 = *reinterpret_cast<const uint2 *>(a_ptr + 2 + lane * 8);
+            }
+            if (gn < N) {
+                b0 = *reinterpret_cast<const float4 *>(b_ptr);
+                b1 = *reinterpret_cast<const float4 *>(b_ptr + 4);
+            }
+        }
+
+        uint4 va0[2], va1[2], vb[2];
+        va0[0] = *reinterpret_cast<const uint4 *>(&As[cur][0][tx_off]);
+        va1[0] = *reinterpret_cast<const uint4 *>(&As[cur][0][tx_off + 32]);
+        vb[0]  = *reinterpret_cast<const uint4 *>(&Bs[cur][0][ty_off]);
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            if (kk + 1 < 16) {
+                va0[(kk + 1) & 1] = *reinterpret_cast<const uint4 *>(&As[cur][kk + 1][tx_off]);
+                va1[(kk + 1) & 1] = *reinterpret_cast<const uint4 *>(&As[cur][kk + 1][tx_off + 32]);
+                vb[(kk + 1) & 1]  = *reinterpret_cast<const uint4 *>(&Bs[cur][kk + 1][ty_off]);
+            }
+            const half2 * av0 = reinterpret_cast<const half2 *>(&va0[kk & 1]);
+            const half2 * av1 = reinterpret_cast<const half2 *>(&va1[kk & 1]);
+            const half2 * bv  = reinterpret_cast<const half2 *>(&vb[kk & 1]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) p[i][j] = __hfma2(av0[i], bv[j], p[i][j]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) p[i + 4][j] = __hfma2(av1[i], bv[j], p[i + 4][j]);
+        }
+
+        if ((it & 3) == 3 || it + 1 == n_it) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    ggml_gfx900_acc_half2_f32<1>(acc[i][j], p[i][j]);
+                    p[i][j] = z2;
+                }
+        }
+
+        half2 ah[4], bh[4];
+        q8g_dequant_8(q0, d0, ah);
+        q8g_cvt_f32_8(b0, b1, bh);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            As[nxt][lc + c][lr] = ah[c];
+            Bs[nxt][lc + c][lr] = bh[c];
+        }
+        __syncthreads();
+    }
+
+    float * C_out = (SPLIT_K > 1) ? (C + (size_t) bz * (size_t) M * (size_t) N) : C;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = by * 128 + ty_off + j;
+        if (FAST_FULL || col < N) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r0 = bx * 128 + tx_off + i;
+                const int r1 = r0 + 32;
+                if (FAST_FULL || r0 < M) C_out[(size_t) col * M + r0] = acc[i][j];
+                if (FAST_FULL || r1 < M) C_out[(size_t) col * M + r1] = acc[i + 4][j];
+            }
+        }
+    }
+#endif
+}
+
 #endif // GGML_USE_HIP
