@@ -254,6 +254,44 @@ static __global__ void reduce_splitk_out(const float * __restrict__ C_partial, d
         }
     }
 }
+
+template <int SPLIT_K, bool APPLY_SCALE = false>
+static __global__ void reduce_splitk_rows_f32(
+        const float * __restrict__ C_partial, float * __restrict__ C,
+        const int M_lim, const int M_ld, const int N, const float scale = 1.0f) {
+    const int64_t MN_full = (int64_t) M_ld * (int64_t) N;
+    const int m4 = M_lim >> 2;
+    const int64_t total4 = (int64_t) m4 * (int64_t) N;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total4) return;
+    const int col = (int) (idx / m4);
+    const int r4  = (int) (idx % m4) * 4;
+    const int64_t off = (int64_t) col * (int64_t) M_ld + r4;
+    float4 sum = *reinterpret_cast<const float4 *>(C_partial + off);
+#pragma unroll
+    for (int k = 1; k < SPLIT_K; ++k) {
+        const float4 v = *reinterpret_cast<const float4 *>(C_partial + (size_t) k * (size_t) MN_full + off);
+        sum.x += v.x;
+        sum.y += v.y;
+        sum.z += v.z;
+        sum.w += v.w;
+    }
+    if constexpr (APPLY_SCALE) {
+        sum.x *= scale;
+        sum.y *= scale;
+        sum.z *= scale;
+        sum.w *= scale;
+    }
+    *reinterpret_cast<float4 *>(C + off) = sum;
+}
+
+static bool ggml_hip_hc_down_split_enabled() {
+    static const bool enabled = []() {
+        const char * e = getenv("GGML_HIP_HC_DOWN_SPLIT");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return enabled;
+}
 #endif
 
 #if defined(GGML_USE_HIP)
@@ -301,7 +339,20 @@ static bool ggml_cuda_mul_mat_q8_0_f32_vega(
 
     const int64_t tiles64 = ((M + 63) / 64) * ((N + 63) / 64);
     if (ggml_hip_gemm_kstagger_enabled()) {
-        if (M >= 128 && M <= 512 && K >= 4096 && N >= 64 && n_kb >= 16) {
+        if (ggml_hip_hc_down_split_enabled() && M >= 128 && M <= 512 && (M & 127) > 0 && (M & 127) <= 4 && N >= 256 && K >= 4096 && n_kb >= 16) {
+            constexpr int SK = 8;
+            const int M_main = (int) (M & ~127);
+            const int M_tail = (int) (M - M_main);
+            ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+            const dim3 grid(M_main / 128, (N + 127) / 128, SK);
+            gemm_q8_0_f32_tn_128x128x32_splitk_vega<SK, true><<<grid, 512, 0, stream>>>(
+                src0->data, (const float *) src1->data, c_part.get(), M_main, (int) M, (int) N, (int) K);
+            const int64_t rb_main = (((int64_t) (M_main >> 2) * N) + 255) / 256;
+            reduce_splitk_rows_f32<SK, false><<<rb_main, 256, 0, stream>>>(
+                c_part.get(), (float *) dst->data, M_main, (int) M, (int) N);
+            gemm_q8_0_f32_tn_tail4_stagger_vega<false><<<(int) ((N + 1) / 2), 256, 0, stream>>>(
+                src0->data, (const float *) src1->data, (float *) dst->data, M_main, M_tail, (int) M, (int) N, (int) K);
+        } else if (M >= 128 && M <= 512 && K >= 4096 && N >= 64 && n_kb >= 16) {
             constexpr int SK = 4;
             ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
             const dim3 grid((M + 127) / 128, (N + 63) / 64, SK);
@@ -314,6 +365,13 @@ static bool ggml_cuda_mul_mat_q8_0_f32_vega(
             const dim3 grid((M + 63) / 64, (N + 63) / 64, SK);
             gemm_q8_0_f32_tn_64x64x32_vega<SK, true><<<grid, 256, 0, stream>>>(
                 src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) N, (int) K);
+            reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
+        } else if (ggml_hip_hc_down_split_enabled() && M >= 256 && M <= 512 && (M & 127) == 0 && N >= 256 && K >= 2048 && n_kb >= 16) {
+            constexpr int SK = 4;
+            ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+            const dim3 grid((M + 127) / 128, (N + 127) / 128, SK);
+            gemm_q8_0_f32_tn_128x128x32_splitk_vega<SK, true><<<grid, 512, 0, stream>>>(
+                src0->data, (const float *) src1->data, c_part.get(), (int) M, (int) M, (int) N, (int) K);
             reduce_splitk_out<SK, float><<<red_blocks, 256, 0, stream>>>(c_part.get(), (float *) dst->data, MN);
         } else if (M >= 256 && M <= 512 && N >= 128 && K >= 1024 && n_kb >= 8) {
             constexpr int SK = 2;
@@ -333,7 +391,7 @@ static bool ggml_cuda_mul_mat_q8_0_f32_vega(
             const dim3 grid((M + 63) / 64, (N + 63) / 64, 1);
             gemm_q8_0_f32_tn_64x64x32_vega<1, true><<<grid, 256, 0, stream>>>(
                 src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
-        } else if (M >= 2048 && N >= 256 && K >= 1024) {
+        } else if (M >= 2048 && N >= 256 && K >= 512) {
             const dim3 grid((M + 127) / 128, (N + 127) / 128, 1);
             gemm_q8_0_f32_tn_128x128x32_vega<true><<<grid, 512, 0, stream>>>(
                 src0->data, (const float *) src1->data, (float *) dst->data, (int) M, (int) N, (int) K);
@@ -394,7 +452,21 @@ bool ggml_cuda_mul_mat_q8_0_f32_vega_scaled(
     cudaStream_t stream = ctx.stream();
     const int64_t MN = M * N;
     const int64_t red_blocks = ((MN + 3) / 4 + 255) / 256;
-    if (ggml_hip_gemm_kstagger_enabled() && M >= 128 && N >= 64) {
+    if (ggml_hip_gemm_kstagger_enabled() && ggml_hip_hc_down_split_enabled() &&
+            M >= 128 && (M & 127) > 0 && (M & 127) <= 4 && N >= 256 && K >= 4096) {
+        constexpr int SK = 8;
+        const int M_main = (int) (M & ~127);
+        const int M_tail = (int) (M - M_main);
+        ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
+        const dim3 grid(M_main / 128, (N + 127) / 128, SK);
+        gemm_q8_0_f32_tn_128x128x32_splitk_vega<SK, true><<<grid, 512, 0, stream>>>(
+            src0->data, (const float *) src1->data, c_part.get(), M_main, (int) M, (int) N, (int) K);
+        const int64_t rb_main = (((int64_t) (M_main >> 2) * N) + 255) / 256;
+        reduce_splitk_rows_f32<SK, true><<<rb_main, 256, 0, stream>>>(
+            c_part.get(), (float *) dst->data, M_main, (int) M, (int) N, scale);
+        gemm_q8_0_f32_tn_tail4_stagger_vega<true><<<(int) ((N + 1) / 2), 256, 0, stream>>>(
+            src0->data, (const float *) src1->data, (float *) dst->data, M_main, M_tail, (int) M, (int) N, (int) K, scale);
+    } else if (ggml_hip_gemm_kstagger_enabled() && M >= 128 && N >= 64) {
         constexpr int SK = 4;
         ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) SK * (size_t) MN);
         const dim3 grid((M + 127) / 128, (N + 63) / 64, SK);

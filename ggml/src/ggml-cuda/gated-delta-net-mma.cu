@@ -452,6 +452,21 @@ static __device__ __forceinline__ float gdn_vega_h2_sum(half2 h) {
     return f.x + f.y;
 }
 
+#if defined(__gfx900__)
+static __device__ __forceinline__ half2 gdn_vega_pkrtz(float a, float b) {
+    union { decltype(__builtin_amdgcn_cvt_pkrtz(0.f, 0.f)) v; half2 h; } r;
+    r.v = __builtin_amdgcn_cvt_pkrtz(a, b);
+    return r.h;
+}
+
+static __device__ __forceinline__ void gdn_vega_mad_mix_h2_f32(float & d0, float & d1, half2 kh, float u) {
+    union { half2 h; uint32_t u; } v;
+    v.h = kh;
+    asm volatile("v_mad_mix_f32 %0, %1, %2, %0 op_sel:[0,0,0] op_sel_hi:[1,0,0]" : "+v"(d0) : "v"(v.u), "v"(u));
+    asm volatile("v_mad_mix_f32 %0, %1, %2, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]" : "+v"(d1) : "v"(v.u), "v"(u));
+}
+#endif
+
 // Vega 10 (gfx900) Chunked WY-Form GDN Prefill Kernel (C=16, V=32, D=128)
 // - Grid: n_seqs * H * 4 blocks (128 blocks for Qwen4 H=32 -> 2 blocks/CU across all 64 CUs)
 // - LDS: ~21.8 KiB (up to 3 WGs/CU in LDS), 0 spills!
@@ -464,16 +479,15 @@ void gdn_vega_c16_v32(ggml_cuda_gdn_mma_args<T> a) {
 #if defined(__gfx900__)
     constexpr int C = 16;
     constexpr int V = 32;
-    constexpr int D_U4 = 68;      // 68 half2 = 17 uint4 = 272 B (16B aligned, 0 bank conflicts)
-    constexpr int D_U4_STEP = 17; // uint4s per row
     constexpr int C_STR = 17;     // 17 floats (0 bank conflicts)
     constexpr int V_STR = 33;     // 33 floats (0 bank conflicts)
     constexpr int V_PER_T = 4;    // 32 / 8
 
-    __shared__ half2 lds_q[C * D_U4];     // 4,352 B
-    __shared__ half2 lds_k[C * D_U4];     // 4,352 B
+    // XOR-swizzled uint4[row][k8 ^ (row & 15)] -> 0% bank conflicts across all 4 warps!
+    __shared__ uint4 lds_q[C][16];        // 4,096 B
+    __shared__ uint4 lds_k[C][16];        // 4,096 B
     __shared__ union {
-        half2 S[V * D_U4];                // 8,704 B
+        uint4 S[V][16];                   // 8,192 B
         struct {
             float inv[C * C_STR];         // 1,088 B
             float sol[C * V_STR];         // 2,112 B
@@ -484,7 +498,7 @@ void gdn_vega_c16_v32(ggml_cuda_gdn_mma_args<T> a) {
     __shared__ float s_U[C * V_STR];      // 2,112 B
     __shared__ float s_pref[C];           //    64 B
     __shared__ float s_beta[C];           //    64 B
-    // Total LDS = 21,824 B (<= 21,845 B -> 3 WGs/CU = 12 waves/CU!)
+    // Total LDS = 20,800 B (0 spills, 0% LDS bank conflicts!)
 
     const int lane  = threadIdx.x;        // 0..63
     const int warp  = threadIdx.y;        // 0..3
@@ -525,28 +539,41 @@ void gdn_vega_c16_v32(ggml_cuda_gdn_mma_args<T> a) {
     for (int64_t t0 = 0; t0 < a.n_tokens; t0 += C) {
         const int valid = (int) min((int64_t) C, a.n_tokens - t0);
 
-        // 1. Stage Q*scale, K, S_reg -> LDS (FP16) + inclusive prefix scan of g[0..15]
-        for (int idx = tid; idx < C * (D / 4); idx += 256) {
-            const int t  = idx >> 5;
-            const int d4 = (idx & 31) * 4;
-            float4 qv = make_float4(0.f, 0.f, 0.f, 0.f);
-            float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
+        // 1. Stage Q*scale, K, S_reg -> XOR-swizzled LDS (FP16 via cvt_pkrtz) + inclusive prefix scan of g[0..15]
+        {
+            const int t  = tid >> 4;  // 0..15
+            const int k8 = tid & 15;  // 0..15 (8 floats)
+            float4 q0 = make_float4(0.f, 0.f, 0.f, 0.f), q1 = make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 k0 = make_float4(0.f, 0.f, 0.f, 0.f), k1 = make_float4(0.f, 0.f, 0.f, 0.f);
             if (t < valid) {
-                const int64_t off = qoff + (t0 + t) * a.sq2 + d4;
-                qv = load_f4(a.q + off);
-                kv = load_f4(a.k + off);
-                qv.x *= a.scale; qv.y *= a.scale; qv.z *= a.scale; qv.w *= a.scale;
+                const int64_t off = qoff + (t0 + t) * a.sq2 + k8 * 8;
+                q0 = load_f4(a.q + off);
+                q1 = load_f4(a.q + off + 4);
+                k0 = load_f4(a.k + off);
+                k1 = load_f4(a.k + off + 4);
+                q0.x *= a.scale; q0.y *= a.scale; q0.z *= a.scale; q0.w *= a.scale;
+                q1.x *= a.scale; q1.y *= a.scale; q1.z *= a.scale; q1.w *= a.scale;
             }
-            lds_q[t * D_U4 + (d4 >> 1) + 0] = __float22half2_rn(make_float2(qv.x, qv.y));
-            lds_q[t * D_U4 + (d4 >> 1) + 1] = __float22half2_rn(make_float2(qv.z, qv.w));
-            lds_k[t * D_U4 + (d4 >> 1) + 0] = __float22half2_rn(make_float2(kv.x, kv.y));
-            lds_k[t * D_U4 + (d4 >> 1) + 1] = __float22half2_rn(make_float2(kv.z, kv.w));
+            union { half2 h[4]; uint4 u; } uq, uk;
+            uq.h[0] = gdn_vega_pkrtz(q0.x, q0.y); uq.h[1] = gdn_vega_pkrtz(q0.z, q0.w);
+            uq.h[2] = gdn_vega_pkrtz(q1.x, q1.y); uq.h[3] = gdn_vega_pkrtz(q1.z, q1.w);
+            uk.h[0] = gdn_vega_pkrtz(k0.x, k0.y); uk.h[1] = gdn_vega_pkrtz(k0.z, k0.w);
+            uk.h[2] = gdn_vega_pkrtz(k1.x, k1.y); uk.h[3] = gdn_vega_pkrtz(k1.z, k1.w);
+            lds_q[t][k8 ^ (t & 15)] = uq.u;
+            lds_k[t][k8 ^ (t & 15)] = uk.u;
         }
+        {
+            const int td_k8 = td >> 3;
+            const int td_hi = (td >> 2) & 1;
 #pragma unroll
-        for (int vi = 0; vi < V_PER_T; ++vi) {
-            const int v = tv0 + vi * 8;
-            sh1.S[v * D_U4 + (td >> 1) + 0] = __float22half2_rn(make_float2(S_reg[vi].x, S_reg[vi].y));
-            sh1.S[v * D_U4 + (td >> 1) + 1] = __float22half2_rn(make_float2(S_reg[vi].z, S_reg[vi].w));
+            for (int vi = 0; vi < V_PER_T; ++vi) {
+                const int v = tv0 + vi * 8;
+                uint2 * p2 = reinterpret_cast<uint2 *>(&sh1.S[v][td_k8 ^ (v & 15)]) + td_hi;
+                union { half2 h[2]; uint2 u; } us;
+                us.h[0] = gdn_vega_pkrtz(S_reg[vi].x, S_reg[vi].y);
+                us.h[1] = gdn_vega_pkrtz(S_reg[vi].z, S_reg[vi].w);
+                *p2 = us.u;
+            }
         }
         if (tid < C) {
             float gv = (tid < valid) ? a.g[goff + (t0 + tid) * a.sb2]    : 0.0f;
@@ -563,28 +590,24 @@ void gdn_vega_c16_v32(ggml_cuda_gdn_mma_args<T> a) {
         }
         __syncthreads();
 
-        // 2. All 4 D=128 GEMMs in parallel across 4 warps!
-        //    Warp 0: A = K @ K^T (16x16, 2x2 tile/lane)
-        //    Warp 1: P = Q @ K^T (16x16, 2x2 tile/lane)
-        //    Warp 2: base = decay * Q @ S (16x32, 2x4 tile/lane -> writes directly to out!)
-        //    Warp 3: U = beta * (v - decay * K @ S) (16x32, 2x4 tile/lane -> writes FP32 s_U!)
+        // 2. All 4 D=128 GEMMs in parallel across 4 warps (0% LDS bank conflicts via XOR swizzle!)
         {
-            const int r0 = (lane >> 3) * 2;                    // 0, 2, ..., 14 (8 rows of 2 = 16)
-            const int c0 = (lane & 7) * (warp < 2 ? 2 : 4);    // 0..14 (w0,w1) or 0..28 step 4 (w2,w3)
-            const half2 * A_m = (warp == 0 || warp == 3) ? lds_k : lds_q;
-            const half2 * B_m = (warp < 2) ? lds_k : sh1.S;
-            const uint4 * a_base = reinterpret_cast<const uint4 *>(A_m + r0 * D_U4);
-            const uint4 * b_base = reinterpret_cast<const uint4 *>(B_m + c0 * D_U4);
+            const int r0 = (lane >> 3) * 2;
+            const int c0 = (lane & 7) * (warp < 2 ? 2 : 4);
+            const uint4 (*A_m)[16] = (warp == 0 || warp == 3) ? lds_k : lds_q;
+            const uint4 (*B_m)[16] = (warp < 2) ? lds_k : sh1.S;
+            const int r0m = r0 & 15, r1m = (r0 + 1) & 15;
 
             if (warp < 2) {
+                const int c0m = c0 & 15, c1m = (c0 + 1) & 15;
                 half2 h00 = __float2half2_rn(0.f), h01 = h00, h10 = h00, h11 = h00;
                 if (c0 <= r0) {
 #pragma unroll 2
                     for (int k8 = 0; k8 < D / 8; ++k8) {
-                        const uint4 a0 = a_base[0 * D_U4_STEP + k8];
-                        const uint4 a1 = a_base[1 * D_U4_STEP + k8];
-                        const uint4 b0 = b_base[0 * D_U4_STEP + k8];
-                        const uint4 b1 = b_base[1 * D_U4_STEP + k8];
+                        const uint4 a0 = A_m[r0    ][k8 ^ r0m];
+                        const uint4 a1 = A_m[r0 + 1][k8 ^ r1m];
+                        const uint4 b0 = B_m[c0    ][k8 ^ c0m];
+                        const uint4 b1 = B_m[c0 + 1][k8 ^ c1m];
                         h00 = gdn_vega_dot4_h2(h00, a0, b0); h01 = gdn_vega_dot4_h2(h01, a0, b1);
                         h10 = gdn_vega_dot4_h2(h10, a1, b0); h11 = gdn_vega_dot4_h2(h11, a1, b1);
                     }
@@ -617,6 +640,7 @@ void gdn_vega_c16_v32(ggml_cuda_gdn_mma_args<T> a) {
                     }
                 }
             } else {
+                const int c0m = c0 & 15, c1m = (c0 + 1) & 15, c2m = (c0 + 2) & 15, c3m = (c0 + 3) & 15;
                 half2 hh[2][4];
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
@@ -625,14 +649,14 @@ void gdn_vega_c16_v32(ggml_cuda_gdn_mma_args<T> a) {
                         hh[i][j] = __float2half2_rn(0.f);
                     }
                 }
-#pragma unroll 1
+#pragma unroll 2
                 for (int k8 = 0; k8 < D / 8; ++k8) {
-                    const uint4 a0 = a_base[0 * D_U4_STEP + k8];
-                    const uint4 a1 = a_base[1 * D_U4_STEP + k8];
-                    const uint4 b0 = b_base[0 * D_U4_STEP + k8];
-                    const uint4 b1 = b_base[1 * D_U4_STEP + k8];
-                    const uint4 b2 = b_base[2 * D_U4_STEP + k8];
-                    const uint4 b3 = b_base[3 * D_U4_STEP + k8];
+                    const uint4 a0 = A_m[r0    ][k8 ^ r0m];
+                    const uint4 a1 = A_m[r0 + 1][k8 ^ r1m];
+                    const uint4 b0 = B_m[c0    ][k8 ^ c0m];
+                    const uint4 b1 = B_m[c0 + 1][k8 ^ c1m];
+                    const uint4 b2 = B_m[c0 + 2][k8 ^ c2m];
+                    const uint4 b3 = B_m[c0 + 3][k8 ^ c3m];
                     hh[0][0] = gdn_vega_dot4_h2(hh[0][0], a0, b0); hh[0][1] = gdn_vega_dot4_h2(hh[0][1], a0, b1);
                     hh[0][2] = gdn_vega_dot4_h2(hh[0][2], a0, b2); hh[0][3] = gdn_vega_dot4_h2(hh[0][3], a0, b3);
                     hh[1][0] = gdn_vega_dot4_h2(hh[1][0], a1, b0); hh[1][1] = gdn_vega_dot4_h2(hh[1][1], a1, b1);
@@ -745,17 +769,20 @@ void gdn_vega_c16_v32(ggml_cuda_gdn_mma_args<T> a) {
             S_reg[vi].z *= dec_end;
             S_reg[vi].w *= dec_end;
         }
-#pragma unroll 1
-        for (int t = 0; t < valid; ++t) {
-            const float2 k0 = __half22float2(lds_k[t * D_U4 + (td >> 1) + 0]);
-            const float2 k1 = __half22float2(lds_k[t * D_U4 + (td >> 1) + 1]);
+        {
+            const int td_k8 = td >> 3;
+            const int td_hi = (td >> 2) & 1;
+#pragma unroll 2
+            for (int t = 0; t < valid; ++t) {
+                const uint2 k2 = *(reinterpret_cast<const uint2 *>(&lds_k[t][td_k8 ^ (t & 15)]) + td_hi);
+                union { uint2 u; half2 h[2]; } ku;
+                ku.u = k2;
 #pragma unroll
-            for (int vi = 0; vi < V_PER_T; ++vi) {
-                const float u = s_U[t * V_STR + (tv0 + vi * 8)];
-                S_reg[vi].x = fmaf(k0.x, u, S_reg[vi].x);
-                S_reg[vi].y = fmaf(k0.y, u, S_reg[vi].y);
-                S_reg[vi].z = fmaf(k1.x, u, S_reg[vi].z);
-                S_reg[vi].w = fmaf(k1.y, u, S_reg[vi].w);
+                for (int vi = 0; vi < V_PER_T; ++vi) {
+                    const float u = s_U[t * V_STR + (tv0 + vi * 8)];
+                    gdn_vega_mad_mix_h2_f32(S_reg[vi].x, S_reg[vi].y, ku.h[0], u);
+                    gdn_vega_mad_mix_h2_f32(S_reg[vi].z, S_reg[vi].w, ku.h[1], u);
+                }
             }
         }
         __syncthreads();

@@ -1223,10 +1223,20 @@ bool ggml_cuda_op_dsv4_hc_pre_gated_gemm_q8_0(
     const int sx2 = (int) (xn_3d->nb[2] / sizeof(float));
     const int sd1 = (int) (pre_dst->nb[1] / sizeof(float));
 
+    static const bool use_2ih = []() {
+        const char * e = getenv("GGML_HIP_HC_PRE_2IH");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
     const dim3 grid((M_out + 63) / 64, (N + 63) / 64, 1);
-    gemm_q8_0_f32_hc_pre_gated_64x64_vega<<<grid, 256, 0, ctx.stream()>>>(
-        w_up->data, (const float *) lo->data, (const float *) xn_3d->data, (float *) pre_dst->data,
-        (int) M_out, (int) N, (int) K, sb1, sx1, sx2, sd1, scale);
+    if (use_2ih && K <= 256) {
+        gemm_q8_0_f32_hc_pre_gated_64x64_2ih_vega<<<grid, 256, 0, ctx.stream()>>>(
+            w_up->data, (const float *) lo->data, (const float *) xn_3d->data, (float *) pre_dst->data,
+            (int) M_out, (int) N, (int) K, sb1, sx1, sx2, sd1, scale);
+    } else {
+        gemm_q8_0_f32_hc_pre_gated_64x64_vega<<<grid, 256, 0, ctx.stream()>>>(
+            w_up->data, (const float *) lo->data, (const float *) xn_3d->data, (float *) pre_dst->data,
+            (int) M_out, (int) N, (int) K, sb1, sx1, sx2, sd1, scale);
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 #else
