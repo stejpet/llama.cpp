@@ -93,6 +93,30 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
+            // Schedule attn_gate right after Qcur (and Kcur right before Vcur) when attn_inp is not sliced,
+            // enabling dual-output {Q, gate} and {K, V} GEMM fusion on the shared attn_norm input.
+            ggml_tensor * gate = nullptr;
+            auto unwrap_mm = [](ggml_tensor * t) -> ggml_tensor * {
+                return (t && t->op == GGML_OP_RESHAPE && t->src[0]) ? t->src[0] : t;
+            };
+            if (!(il == n_layer - 1 && inp_out_ids)) {
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                cb(gate, "attn_gate_proj", il);
+                ggml_tensor * q_mm = unwrap_mm(Qcur);
+                if (q_mm && q_mm->op == GGML_OP_MUL_MAT && gate->op == GGML_OP_MUL_MAT) {
+                    ggml_build_forward_expand(gf, q_mm);
+                    ggml_build_forward_expand(gf, gate);
+                }
+            }
+            {
+                ggml_tensor * k_mm = unwrap_mm(Kcur);
+                ggml_tensor * v_mm = unwrap_mm(Vcur);
+                if (k_mm && v_mm && k_mm->op == GGML_OP_MUL_MAT && v_mm->op == GGML_OP_MUL_MAT) {
+                    ggml_build_forward_expand(gf, k_mm);
+                    ggml_build_forward_expand(gf, v_mm);
+                }
+            }
+
             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
@@ -118,9 +142,11 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
                 inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
             }
 
-            // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
-            cb(gate, "attn_gate_proj", il);
+            // gate = wqkv_gate @ attn_inp (deferred to here only when attn_inp was sliced on final layer)
+            if (!gate) {
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                cb(gate, "attn_gate_proj", il);
+            }
 
             gate = ggml_sigmoid(ctx0, gate);
             cb(gate, "attn_gate_sig", il);

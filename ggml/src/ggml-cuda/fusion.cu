@@ -2220,6 +2220,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             }
         }
     }
+    if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT }, { i, i + 1 })) {
+        ggml_tensor * n0 = cgraph->nodes[i];
+        ggml_tensor * n1 = cgraph->nodes[i + 1];
+        if (n0->src[1] == n1->src[1] &&
+                !ggml_get_src_scale(n0, 0) && !ggml_get_src_scale(n1, 0)) {
+            const int out_idxs[2] = { i, i + 1 };
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_idxs, 2) &&
+                    ggml_hip_try_gemm_qk_dual_vega(*cuda_ctx, n0->src[0], n1->src[0], n0->src[1], n0, n1)) {
+                return 1;
+            }
+        }
+    }
 #endif
 
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on

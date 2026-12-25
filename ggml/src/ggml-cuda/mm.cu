@@ -1024,4 +1024,7 @@ void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 bool ggml_hip_try_gemm_qk_swiglu_vega(ggml_backend_cuda_context & ctx, const ggml_tensor * w_gate, const ggml_tensor * w_up, const ggml_tensor * x, ggml_tensor * dst) {
     return ggml_hip_try_gemm_qk_swiglu_vega_impl(ctx, w_gate, w_up, x, dst);
 }
+bool ggml_hip_try_gemm_qk_dual_vega(ggml_backend_cuda_context & ctx, const ggml_tensor * w0, const ggml_tensor * w1, const ggml_tensor * x, ggml_tensor * dst0, ggml_tensor * dst1) {
+    return ggml_hip_try_gemm_qk_dual_vega_impl(ctx, w0, w1, x, dst0, dst1);
+}
 #endif
