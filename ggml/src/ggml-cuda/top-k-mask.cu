@@ -185,7 +185,7 @@ static __device__ __forceinline__ void tkr_wave64_bitonic_sort(uint64_t & val, i
 // one thread per list entry, blockIdx.x is the row: the cell of a live pick or an extra cell, else -1
 // the picks are listed in pick order, as in the grouped kernel: the order of top_k is unspecified and the list order
 // is the order of the attention sums
-template <typename T, bool allow_bitonic = true>
+template <typename T, bool allow_bitonic = true, bool DUAL_F16 = false>
 static __global__ void top_k_rows_kernel(
         const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
         const int64_t n_res, const int64_t ne1, const int64_t ne2, const int32_t n_kv,
@@ -194,7 +194,8 @@ static __global__ void top_k_rows_kernel(
         const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
         const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
         const int64_t sb0, const int64_t sb1,
-        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
+        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3,
+        half * dst_f16 = nullptr, const int64_t sd1_f = 0, const int64_t sd2_f = 0, const int64_t sd3_f = 0) {
     ggml_cuda_pdl_lc();
 
     const int64_t ir = blockIdx.x;
@@ -373,7 +374,11 @@ static __global__ void top_k_rows_kernel(
             c = -1;
         }
 
-        if constexpr (std::is_same_v<T, int32_t>) {
+        if constexpr (DUAL_F16) {
+            dst_row[d] = c;
+            half * dst_f16_row = dst_f16 + i1*sd1_f + i2*sd2_f + i3*sd3_f;
+            dst_f16_row[d] = ggml_cuda_cast<half>(c >= 0 ? 0.0f : -INFINITY);
+        } else if constexpr (std::is_same_v<T, int32_t>) {
             dst_row[d] = c;
         } else {
             dst_row[d] = ggml_cuda_cast<T>(c >= 0 ? 0.0f : -INFINITY);
@@ -519,7 +524,7 @@ static __device__ __forceinline__ void tkr_wave64_bitonic_sort_u32(uint32_t & v,
 
 // O(1)-in-n_pick 32-bit LDS bitonic sort + dedup for grouped top_k_rows (n_group * n_top <= 1024, n_group <= 32, n_pick <= 0x07FFFFFF).
 // Eliminates O(n_pick) global rows_of_all alloc/zero/atomicOr/scan (4 KiB LDS, 0 B global scratch, 0 spills, bit-exact).
-template <typename T>
+template <typename T, bool DUAL_F16 = false>
 __launch_bounds__(512, 2)
 static __global__ void top_k_rows_grouped_lds_kernel(
         const int32_t * __restrict__ top_k,
@@ -533,7 +538,8 @@ static __global__ void top_k_rows_grouped_lds_kernel(
         const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
         const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
         const int64_t sb0, const int64_t sb1,
-        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
+        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3,
+        half * __restrict__ dst_f16 = nullptr, const int64_t sd1_f = 0, const int64_t sd2_f = 0, const int64_t sd3_f = 0) {
     constexpr int BLOCK_SIZE = 512;
     constexpr int MAX_N      = 1024;
     constexpr int WARP_SZ    = 64;
@@ -549,9 +555,20 @@ static __global__ void top_k_rows_grouped_lds_kernel(
     const int64_t i3 = ig / (n_grp1 * ne2);
 
     T * dst_base = dst + i2 * sd2 + i3 * sd3;
+    half * dst_f16_grp = nullptr;
+    if constexpr (DUAL_F16) {
+        dst_f16_grp = dst_f16 + (g * n_group) * sd1_f + i2 * sd2_f + i3 * sd3_f;
+    }
     auto emit = [&](const int64_t e, int32_t c, const uint32_t rows) {
         c = (c >= 0 && c < n_kv) ? c : -1;
-        if constexpr (std::is_same_v<T, int32_t>) {
+        if constexpr (DUAL_F16) {
+            dst_base[g * sd1 + e] = c;
+            const half h_zero = __float2half(0.0f);
+            const half h_ninf = __float2half(-INFINITY);
+            for (int j = 0; j < n_group; ++j) {
+                dst_f16_grp[(int64_t) j * sd1_f + e] = (c >= 0 && ((rows >> j) & 1u)) ? h_zero : h_ninf;
+            }
+        } else if constexpr (std::is_same_v<T, int32_t>) {
             dst_base[g * sd1 + e] = c;
         } else {
             for (int j = 0; j < n_group; ++j) {
@@ -778,7 +795,8 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
                 top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
                 score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
                 blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
-                extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+                extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0,
+            (half *) nullptr, (int64_t) 0, (int64_t) 0, (int64_t) 0);
         return;
     }
 #endif
@@ -794,8 +812,133 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
             score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
             blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
-            extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+            extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0,
+            (half *) nullptr, (int64_t) 0, (int64_t) 0, (int64_t) 0);
 }
+
+
+#if defined(GGML_USE_HIP)
+static bool ggml_hip_topk_rows_dual_enabled() {
+    static const bool enabled = []() {
+        const char * e = getenv("GGML_HIP_TOPK_ROWS_DUAL");
+        return e ? atoi(e) != 0 : true;
+    }();
+    return enabled;
+}
+
+bool ggml_cuda_op_top_k_rows_dual(ggml_backend_cuda_context & ctx, ggml_tensor * dst_i32, ggml_tensor * dst_f16) {
+    if (!ggml_hip_topk_rows_dual_enabled()) {
+        return false;
+    }
+    if (dst_i32->type != GGML_TYPE_I32 || dst_f16->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (dst_i32->nb[0] != sizeof(int32_t) || dst_f16->nb[0] != sizeof(half)) {
+        return false;
+    }
+    for (int s = 0; s < 4; ++s) {
+        if (dst_i32->src[s] != dst_f16->src[s]) {
+            return false;
+        }
+    }
+    const int32_t n_kv    = ggml_get_op_params_i32(dst_i32, GGML_INTERNAL_OP_PARAMS + 0);
+    const int     n_group = ggml_get_op_params_i32(dst_i32, GGML_INTERNAL_OP_PARAMS + 1);
+    if (n_kv != ggml_get_op_params_i32(dst_f16, GGML_INTERNAL_OP_PARAMS + 0) ||
+            n_group != ggml_get_op_params_i32(dst_f16, GGML_INTERNAL_OP_PARAMS + 1)) {
+        return false;
+    }
+    if (dst_i32->ne[0] != dst_f16->ne[0] || dst_i32->ne[2] != dst_f16->ne[2] || dst_i32->ne[3] != dst_f16->ne[3]) {
+        return false;
+    }
+
+    const ggml_tensor * top_k  = dst_i32->src[0];
+    const ggml_tensor * score  = dst_i32->src[1];
+    const ggml_tensor * blocks = dst_i32->src[2];
+    const ggml_tensor * extra  = dst_i32->src[3];
+    const int64_t n_res  = dst_i32->ne[0];
+    const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+    const size_t si = sizeof(int32_t);
+    const size_t sf = sizeof(float);
+
+    if (n_group > 1) {
+        if (dst_f16->ne[1] != dst_i32->ne[1] * n_group) {
+            return false;
+        }
+        const int64_t n_grp1   = (top_k->ne[1] + n_group - 1) / n_group;
+        const int64_t n_groups = n_grp1 * top_k->ne[2] * top_k->ne[3];
+        if (!ggml_hip_topk_grouped_lds_enabled() ||
+                ggml_cuda_info().devices[ctx.device].warp_size != 64 ||
+                n_group > 32 || top_k->ne[0] <= 0 ||
+                (int64_t) n_group * top_k->ne[0] > 1024 || n_pick > 0x07FFFFFF || n_groups > INT_MAX) {
+            return false;
+        }
+        const dim3 block_dims(512, 1, 1);
+        const dim3 grid_dims(n_groups, 1, 1);
+        top_k_rows_grouped_lds_kernel<int32_t, true><<<grid_dims, block_dims, 0, ctx.stream()>>>(
+                (const int32_t *) top_k->data,
+                score  ? (const float   *) score->data  : nullptr,
+                blocks ? (const int32_t *) blocks->data : nullptr,
+                extra  ? (const int32_t *) extra->data  : nullptr,
+                (int32_t *) dst_i32->data,
+                n_res, top_k->ne[1], n_grp1, top_k->ne[2], n_kv, n_group,
+                top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
+                dst_i32->nb[1]/sizeof(int32_t), dst_i32->nb[2]/sizeof(int32_t), dst_i32->nb[3]/sizeof(int32_t),
+                top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
+                score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
+                blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
+                extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0,
+                (half *) dst_f16->data,
+                dst_f16->nb[1]/sizeof(half), dst_f16->nb[2]/sizeof(half), dst_f16->nb[3]/sizeof(half));
+        return true;
+    }
+
+    if (dst_i32->ne[1] != dst_f16->ne[1]) {
+        return false;
+    }
+    const bool use_bitonic = ggml_hip_topk_rows_bitonic_enabled();
+    const int block_size = (top_k->ne[0] > 256 || (use_bitonic && top_k->ne[0] > 1 && top_k->ne[0] <= 512 && top_k->ne[0] != n_pick))
+        ? 512 : 256;
+    const dim3 block_dims(block_size, 1, 1);
+    const dim3 grid_dims(ggml_nrows(dst_i32), 1, 1);
+    const size_t smem = 3 * top_k->ne[0] * sizeof(int32_t);
+    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, smem, ctx.stream());
+
+    if (!use_bitonic) {
+        ggml_cuda_kernel_launch(top_k_rows_kernel<int32_t, false, true>, launch_params,
+                (const int32_t *) top_k->data,
+                score  ? (const float   *) score->data  : nullptr,
+                blocks ? (const int32_t *) blocks->data : nullptr,
+                extra  ? (const int32_t *) extra->data  : nullptr,
+                (int32_t *) dst_i32->data,
+                n_res, dst_i32->ne[1], dst_i32->ne[2], n_kv,
+                top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
+                dst_i32->nb[1]/sizeof(int32_t), dst_i32->nb[2]/sizeof(int32_t), dst_i32->nb[3]/sizeof(int32_t),
+                top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
+                score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
+                blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
+                extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0,
+                (half *) dst_f16->data,
+                dst_f16->nb[1]/sizeof(half), dst_f16->nb[2]/sizeof(half), dst_f16->nb[3]/sizeof(half));
+    } else {
+        ggml_cuda_kernel_launch(top_k_rows_kernel<int32_t, true, true>, launch_params,
+                (const int32_t *) top_k->data,
+                score  ? (const float   *) score->data  : nullptr,
+                blocks ? (const int32_t *) blocks->data : nullptr,
+                extra  ? (const int32_t *) extra->data  : nullptr,
+                (int32_t *) dst_i32->data,
+                n_res, dst_i32->ne[1], dst_i32->ne[2], n_kv,
+                top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
+                dst_i32->nb[1]/sizeof(int32_t), dst_i32->nb[2]/sizeof(int32_t), dst_i32->nb[3]/sizeof(int32_t),
+                top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
+                score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
+                blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
+                extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0,
+                (half *) dst_f16->data,
+                dst_f16->nb[1]/sizeof(half), dst_f16->nb[2]/sizeof(half), dst_f16->nb[3]/sizeof(half));
+    }
+    return true;
+}
+#endif
 
 void ggml_cuda_op_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     switch (dst->type) {

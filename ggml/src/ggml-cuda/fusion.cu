@@ -9,6 +9,8 @@
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
 #include "mm.cuh"
+#include "top-k-mask.cuh"
+#include "ggml-impl.h"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
@@ -2121,6 +2123,42 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+#if defined(GGML_USE_HIP)
+    // Exp #86 Strike #3: Fuse back-to-back ggml_internal_top_k_rows (I32 sel_rows + F16 sel_mask) into 1 launch!
+    if (node->op == GGML_OP_CUSTOM) {
+        const char * id0 = ggml_internal_op_id(node);
+        if (id0 && strcmp(id0, "ggml_internal_top_k_rows") == 0) {
+            int j = i + 1;
+            while (j < cgraph->n_nodes && (ggml_cuda_is_view_or_noop(cgraph->nodes[j]) || (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)) {
+                ++j;
+            }
+            if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_CUSTOM) {
+                ggml_tensor * n0 = node;
+                ggml_tensor * n1 = cgraph->nodes[j];
+                const char * id1 = ggml_internal_op_id(n1);
+                if (id1 && strcmp(id1, "ggml_internal_top_k_rows") == 0) {
+                    ggml_tensor * dst_i32 = (n0->type == GGML_TYPE_I32 && n1->type == GGML_TYPE_F16) ? n0 :
+                                            (n1->type == GGML_TYPE_I32 && n0->type == GGML_TYPE_F16) ? n1 : nullptr;
+                    ggml_tensor * dst_f16 = (dst_i32 == n0) ? n1 : n0;
+                    if (dst_i32 && !ggml_cuda_tensors_overlap(dst_i32, dst_f16)) {
+                        bool alias_src = false;
+                        for (int s = 0; s < 4; ++s) {
+                            if (dst_i32->src[s] && (ggml_cuda_tensors_overlap(dst_i32, dst_i32->src[s]) ||
+                                                    ggml_cuda_tensors_overlap(dst_f16, dst_i32->src[s]))) {
+                                alias_src = true;
+                                break;
+                            }
+                        }
+                        if (!alias_src && ggml_cuda_op_top_k_rows_dual(*cuda_ctx, dst_i32, dst_f16)) {
+                            return j - i;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
 
@@ -2862,6 +2900,30 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 if (no_input_alias && ggml_cuda_mul_mat_id_moe_mmq_fused(*cuda_ctx, up, gate, glu, down)) {
                     return 3;
                 }
+            }
+        }
+    }
+
+    // Exp #86 Strike #2: Fuse 3-node dense Q8_0 prefill { MUL_MAT(gate), MUL_MAT(up), GLU(SWIGLU) } (e.g. ffn_gate/up_shexp 512x512x2048).
+    // Runs Gate+Up in 1 batched 128x128x32 SK=2 launch sharing B in L2 + 1 fused reduce_splitk_swiglu_f32 (5 -> 2 launches).
+    if (node->op == GGML_OP_MUL_MAT && !scaled_mm && i + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
+            cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+        ggml_tensor * n0  = cgraph->nodes[i];
+        ggml_tensor * n1  = cgraph->nodes[i + 1];
+        ggml_tensor * glu = cgraph->nodes[i + 2];
+        if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                ggml_get_op_params_i32(glu, 1) == 0 &&
+                !ggml_get_src_scale(n0, 0) && !ggml_get_src_scale(n1, 0) &&
+                n0->src[1] == n1->src[1] &&
+                ((glu->src[0] == n0 && glu->src[1] == n1) || (glu->src[0] == n1 && glu->src[1] == n0)) &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+            ggml_tensor * gate = (glu->src[0] == n0) ? n0 : n1;
+            ggml_tensor * up   = (glu->src[0] == n0) ? n1 : n0;
+            const int out_nodes[] = { i + 2 };
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1, gate->src[1]) &&
+                    ggml_cuda_mul_mat_q8_0_f32_gu_swiglu_vega(*cuda_ctx, gate->src[0], up->src[0], gate->src[1], glu)) {
+                return 2;
             }
         }
     }

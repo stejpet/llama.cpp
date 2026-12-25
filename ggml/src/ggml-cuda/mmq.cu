@@ -8,6 +8,16 @@
 #include <climits>
 #include <cstdint>
 
+#if defined(GGML_USE_HIP)
+bool ggml_hip_moe_q6k_down_128_enabled();
+void ggml_hip_launch_moe_q6k_soa_128x16(
+        const void * x, const int * y_in,
+        const ggml_cuda_mm_id_tile_spec * tile_spec, const int32_t * ids_dst,
+        float * dst, const int nrows_x, const int stride_row_x, const int ncols_y,
+        const int stride_col_dst, const int n_kb, const int soa_n_blks_exp,
+        const int ntj, cudaStream_t stream);
+#endif
+
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
@@ -51,6 +61,21 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             mul_mat_q_case<GGML_TYPE_Q5_K, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q6_K:
+#if defined(GGML_USE_HIP)
+            if (args.x_is_soa && args.ids_dst != nullptr && args.tile_spec != nullptr &&
+                    args.J_best == 16 && args.type_dst == GGML_TYPE_F32 && args.fusion.gate == nullptr &&
+                    (args.nrows_x % 128) == 0 && (args.ncols_x % QK_K) == 0 &&
+                    args.nchannels_y == 1 && args.nsamples_x == 1 && args.nsamples_y == 1 &&
+                    ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VEGA &&
+                    ggml_hip_moe_q6k_down_128_enabled()) {
+                ggml_hip_launch_moe_q6k_soa_128x16(
+                    args.x, args.y, args.tile_spec, args.ids_dst, (float *) args.dst,
+                    (int) args.nrows_x, (int) args.stride_row_x, (int) args.ncols_y,
+                    (int) args.nrows_dst, (int) (args.ncols_x / QK_K), (int) args.stride_channel_x,
+                    (int) args.ntj, stream);
+                break;
+            }
+#endif
             mul_mat_q_case<GGML_TYPE_Q6_K, GGML_PREC_Q8>(ctx, args, stream);
             break;
 // -----------------------------------------------------------------------

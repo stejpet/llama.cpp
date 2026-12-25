@@ -432,6 +432,57 @@ static bool ggml_cuda_mul_mat_q8_0_f32_vega(
 
 
 
+
+bool ggml_cuda_mul_mat_q8_0_f32_gu_swiglu_vega(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_gate,
+        const ggml_tensor * w_up,
+        const ggml_tensor * src1,
+        ggml_tensor       * dst) {
+    static const bool enabled = []() {
+        const char * v = getenv("GGML_HIP_Q8_GEMM");
+        if (v && v[0] == '0' && v[1] == '\0') return false;
+        const char * v2 = getenv("GGML_HIP_Q8_GU_SWIGLU");
+        return !(v2 && v2[0] == '0' && v2[1] == '\0');
+    }();
+    if (!enabled) return false;
+    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_VEGA) return false;
+    if (w_gate->type != GGML_TYPE_Q8_0 || w_up->type != GGML_TYPE_Q8_0 ||
+            src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    const int64_t K = w_gate->ne[0], M = w_gate->ne[1], N = src1->ne[1];
+    if (w_up->ne[0] != K || w_up->ne[1] != M || src1->ne[0] != K || dst->ne[0] != M || dst->ne[1] != N) return false;
+    if (K < 1024 || (K & 31) != 0 || M < 256 || M > 1024 || N < 128) return false;
+    if (w_gate->ne[2] != 1 || w_gate->ne[3] != 1 || w_up->ne[2] != 1 || w_up->ne[3] != 1 ||
+            src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) return false;
+    if (!ggml_is_contiguous(w_gate) || !ggml_is_contiguous(w_up) ||
+            !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
+    if ((((uintptr_t) src1->data) & 15) != 0) return false;
+
+    const int64_t nM = (M + 127) / 128;
+    const int64_t nN = (N + 127) / 128;
+    const int64_t tiles_gu = 2 * nM * nN;
+    if (tiles_gu > 64 || (K >> 5) < 8) return false;
+
+    cudaStream_t stream = ctx.stream();
+    constexpr int SK = 2;
+    const int64_t MN = M * N;
+    ggml_cuda_pool_alloc<float> c_part(ctx.pool(), (size_t) (2 * SK) * (size_t) MN);
+    float * cg = c_part.get();
+    float * cu = c_part.get() + (size_t) SK * (size_t) MN;
+    const dim3 grid(2 * nM, nN, SK);
+    const bool stag = ggml_hip_gemm_kstagger_enabled();
+    if (stag) {
+        gemm_q8_0_f32_tn_128x128x32_gu_splitk_vega<SK, true><<<grid, 512, 0, stream>>>(
+            w_gate->data, w_up->data, (const float *) src1->data, cg, cu, (int) M, (int) N, (int) K);
+    } else {
+        gemm_q8_0_f32_tn_128x128x32_gu_splitk_vega<SK, false><<<grid, 512, 0, stream>>>(
+            w_gate->data, w_up->data, (const float *) src1->data, cg, cu, (int) M, (int) N, (int) K);
+    }
+    const int64_t red_blocks = ((MN + 3) / 4 + 255) / 256;
+    reduce_splitk_swiglu_f32<SK><<<red_blocks, 256, 0, stream>>>(cg, cu, (float *) dst->data, MN);
+    return true;
+}
+
 bool ggml_cuda_mul_mat_q8_0_f32_vega_scaled(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, float scale) {
     static const bool enabled = []() {
