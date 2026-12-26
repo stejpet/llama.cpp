@@ -107,6 +107,8 @@ struct ggml_hip_batch_copy_pool {
     ggml_cuda_batch_copy_descriptor * h_desc = nullptr;
 
     bool ensure_init(int device) {
+        static std::mutex g_init_mtx;
+        std::lock_guard<std::mutex> init_lock(g_init_mtx);
         if (initialized) {
             return true;
         }
