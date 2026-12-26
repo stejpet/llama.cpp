@@ -10,6 +10,13 @@
 
 #if defined(GGML_USE_HIP)
 bool ggml_hip_moe_q6k_down_128_enabled();
+bool ggml_hip_moe_q6k_j32_enabled();
+void ggml_hip_launch_moe_q6k_soa_128x32(
+    const void * x, const int * y_in,
+    const ggml_cuda_mm_id_tile_spec * tile_spec, const int32_t * ids_dst,
+    float * dst, const int nrows_x, const int stride_row_x, const int ncols_y,
+    const int stride_col_dst, const int n_kb, const int soa_n_blks_exp,
+    const int ntj, cudaStream_t stream);
 void ggml_hip_launch_moe_q6k_soa_128x16(
         const void * x, const int * y_in,
         const ggml_cuda_mm_id_tile_spec * tile_spec, const int32_t * ids_dst,
@@ -63,16 +70,24 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_Q6_K:
 #if defined(GGML_USE_HIP)
             if (args.x_is_soa && args.ids_dst != nullptr && args.tile_spec != nullptr &&
-                    args.J_best == 16 && args.type_dst == GGML_TYPE_F32 && args.fusion.gate == nullptr &&
+                    (args.J_best == 16 || args.J_best == 32) && args.type_dst == GGML_TYPE_F32 && args.fusion.gate == nullptr &&
                     (args.nrows_x % 128) == 0 && (args.ncols_x % QK_K) == 0 &&
                     args.nchannels_y == 1 && args.nsamples_x == 1 && args.nsamples_y == 1 &&
                     ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VEGA &&
                     ggml_hip_moe_q6k_down_128_enabled()) {
-                ggml_hip_launch_moe_q6k_soa_128x16(
-                    args.x, args.y, args.tile_spec, args.ids_dst, (float *) args.dst,
-                    (int) args.nrows_x, (int) args.stride_row_x, (int) args.ncols_y,
-                    (int) args.nrows_dst, (int) (args.ncols_x / QK_K), (int) args.stride_channel_x,
-                    (int) args.ntj, stream);
+                if (args.J_best == 32) {
+                    ggml_hip_launch_moe_q6k_soa_128x32(
+                        args.x, args.y, args.tile_spec, args.ids_dst, (float *) args.dst,
+                        (int) args.nrows_x, (int) args.stride_row_x, (int) args.ncols_y,
+                        (int) args.nrows_dst, (int) (args.ncols_x / QK_K), (int) args.stride_channel_x,
+                        (int) args.ntj, stream);
+                } else {
+                    ggml_hip_launch_moe_q6k_soa_128x16(
+                        args.x, args.y, args.tile_spec, args.ids_dst, (float *) args.dst,
+                        (int) args.nrows_x, (int) args.stride_row_x, (int) args.ncols_y,
+                        (int) args.nrows_dst, (int) (args.ncols_x / QK_K), (int) args.stride_channel_x,
+                        (int) args.ntj, stream);
+                }
                 break;
             }
 #endif
@@ -493,6 +508,11 @@ static __global__ void moe_mmq_zero_skipped_f32(
 
 #if defined(GGML_USE_HIP)
 bool ggml_hip_moe_q6k_gu_swiglu_enabled();
+void ggml_hip_launch_moe_q6k_gu_swiglu_q8_1_j32(
+    const void * x_up, const void * x_gate, const int * y_in,
+    const ggml_cuda_mm_id_tile_spec * tile_spec, void * y_out,
+    const int nrows_x, const int stride_row_x, const int ncols_y,
+    const int n_kb, const int soa_n_blks_exp, const int ntj, cudaStream_t stream);
 void ggml_hip_launch_moe_q6k_gu_swiglu_q8_1(
         const void * x_up, const void * x_gate, const int * y_in,
         const ggml_cuda_mm_id_tile_spec * tile_spec, void * y_out,
@@ -593,8 +613,38 @@ bool ggml_cuda_mul_mat_id_moe_mmq_fused(
     if (J_gu <= 0 || J_gu != J_down) {
         return false;
     }
-    const int J_best = J_gu;
+    int J_best = J_gu;
     const int nthreads_max = std::max(nthreads_gu, nthreads_down);
+#if defined(GGML_USE_HIP)
+    const int64_t ne10_down_pad_chk = GGML_PAD(w_down->ne[0], MATRIX_ROW_PADDING);
+    const bool use_q6k_j32 =
+        J_best == 16 &&
+        cc == GGML_CUDA_CC_VEGA &&
+        ggml_hip_moe_q6k_j32_enabled() &&
+        ggml_hip_moe_q6k_gu_swiglu_enabled() &&
+        ggml_hip_moe_q6k_down_128_enabled() &&
+        w_up->type == GGML_TYPE_Q6_K &&
+        w_gate->type == GGML_TYPE_Q6_K &&
+        w_down->type == GGML_TYPE_Q6_K &&
+        !fb_up && !fb_down &&
+        ggml_hip_is_q6k_soa(w_up->data) &&
+        ggml_hip_is_q6k_soa(w_gate->data) &&
+        ggml_hip_is_q6k_soa(w_down->data) &&
+        (w_up->ne[1] % 128) == 0 &&
+        w_up->ne[1] == ne10_down_pad_chk &&
+        w_up->ne[1] == w_gate->ne[1] &&
+        w_up->ne[0] == w_gate->ne[0] &&
+        (w_up->ne[0] % QK_K) == 0 &&
+        w_up->nb[1] == w_gate->nb[1] &&
+        w_up->nb[2] == w_gate->nb[2] &&
+        (w_down->ne[1] % 128) == 0 &&
+        (w_down->ne[0] % QK_K) == 0 &&
+        down->type == GGML_TYPE_F32 &&
+        (ne12 * n_expert_used) >= 8 * ne02;
+    if (use_q6k_j32) {
+        J_best = 32;
+    }
+#endif
 
     // Clear padding if any weight is in a compute buffer
     for (const ggml_tensor * t : { w_up, w_gate, w_down }) {
@@ -678,7 +728,7 @@ bool ggml_cuda_mul_mat_id_moe_mmq_fused(
     const bool use_q6k_gu_swiglu =
         ggml_hip_moe_q6k_gu_swiglu_enabled() &&
         cc == GGML_CUDA_CC_VEGA &&
-        J_best == 16 &&
+        (J_best == 16 || J_best == 32) &&
         w_up->type == GGML_TYPE_Q6_K &&
         w_gate->type == GGML_TYPE_Q6_K &&
         w_down->type == GGML_TYPE_Q6_K &&
@@ -697,10 +747,17 @@ bool ggml_cuda_mul_mat_id_moe_mmq_fused(
         const int s01_gu = (int) (w_up->nb[1] / ts_src0);
         const int s02_gu = (int) (w_up->nb[2] / ts_src0);
         const int n_kb   = (int) (w_up->ne[0] / QK_K);
-        ggml_hip_launch_moe_q6k_gu_swiglu_q8_1(
-            w_up->data, w_gate->data, (const int *) src1_q8_1.get(), tile_spec.get(),
-            src1_q8_1_down.get(), (int) w_up->ne[1], s01_gu, (int) ne_get_rows,
-            n_kb, s02_gu, ntj, stream);
+        if (J_best == 32) {
+            ggml_hip_launch_moe_q6k_gu_swiglu_q8_1_j32(
+                w_up->data, w_gate->data, (const int *) src1_q8_1.get(), tile_spec.get(),
+                src1_q8_1_down.get(), (int) w_up->ne[1], s01_gu, (int) ne_get_rows,
+                n_kb, s02_gu, ntj, stream);
+        } else {
+            ggml_hip_launch_moe_q6k_gu_swiglu_q8_1(
+                w_up->data, w_gate->data, (const int *) src1_q8_1.get(), tile_spec.get(),
+                src1_q8_1_down.get(), (int) w_up->ne[1], s01_gu, (int) ne_get_rows,
+                n_kb, s02_gu, ntj, stream);
+        }
         CUDA_CHECK(cudaGetLastError());
 
         if (down_overlaps_gu && ggml_backend_buffer_is_host(w_down->buffer)) {
