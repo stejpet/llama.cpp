@@ -728,7 +728,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    ggml_tensor * w_out = model.output;
+    ggml_tensor * w_out_base = model.output;
+    ggml_tensor * w_out      = w_out_base;
     {
         const int64_t draft_vocab = llama_mtp_draft_vocab_limit();
         if (draft_vocab >= 8192 && draft_vocab < w_out->ne[1]) {
@@ -736,7 +737,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             w_out = ggml_view_2d(ctx0, w_out, w_out->ne[0], n_rows, w_out->nb[1], 0);
         }
     }
-    cur = build_lora_mm(w_out, cur);
+    cur = build_lora_apply(w_out_base, build_lora_mm_base(w_out, cur), cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

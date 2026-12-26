@@ -2584,10 +2584,14 @@ static bool try_launch_q8_0_gcn_saddr_wave64(
     // On Vega 10 (64 CUs, 28 VGPR = 8 waves/SIMD = 16 blks/CU), gridDim.x in [1009..1024] hits a 2x-4.7x hardware cliff;
     // padding gridDim.x to 1025 (+1 immediate-return block) avoids it completely!
     bool use_rpb2;
+    static const bool lmhead_rpb2 = [] {
+        const char * e = getenv("GGML_HIP_LMHEAD_RPB2");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
     if (has_gate_swiglu) {
         use_rpb2 = (nrows_x > 1024);
     } else if (ncols_dst == 1) {
-        use_rpb2 = (ncols_x <= 512 && nrows_x >= 1024);
+        use_rpb2 = (ncols_x <= 512 && nrows_x >= 1024) || (lmhead_rpb2 && nrows_x >= 32768);
     } else {
         use_rpb2 = (nrows_x > 1024);
     }

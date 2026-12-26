@@ -721,8 +721,12 @@ static bool ggml_cuda_mul_mat_bf16_f32_vega(
     if (!enabled) return false;
     if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_VEGA) return false;
     if (src0->type != GGML_TYPE_BF16 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    static const bool small_n = []() {
+        const char * e = getenv("GGML_HIP_F32_BF16_SMALLN");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
     const int64_t K = src0->ne[0], M = src0->ne[1], N = src1->ne[1];
-    if (K < 256 || (K & 31) != 0 || M < 32 || N < 32) return false;
+    if (K < 256 || (K & 31) != 0 || M < 32 || N <= (small_n ? 8 : 31)) return false;
     if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
     if ((((uintptr_t) src0->data | (uintptr_t) src1->data) & 15) != 0) return false;
@@ -762,8 +766,12 @@ static bool ggml_cuda_mul_mat_f32_f32_vega(
     if (!enabled) return false;
     if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_VEGA) return false;
     if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    static const bool small_n = []() {
+        const char * e = getenv("GGML_HIP_F32_BF16_SMALLN");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
     const int64_t K = src0->ne[0], M = src0->ne[1], N = src1->ne[1];
-    if (K < 1024 || (K & 15) != 0 || M < 32 || M > 512 || N < 32) return false;
+    if (K < 1024 || (K & 15) != 0 || M < 32 || M > 512 || N <= (small_n ? 8 : 31)) return false;
     if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
     if ((((uintptr_t) src0->data | (uintptr_t) src1->data) & 15) != 0) return false;
@@ -1299,12 +1307,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 #endif
 #if defined(GGML_USE_HIP)
     if (!scale_fold && src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-            ggml_prec_get_acc(dst) != GGML_PREC_F32 && ne11 > 32 &&
+            ggml_prec_get_acc(dst) != GGML_PREC_F32 && ne11 > 8 &&
             ggml_cuda_mul_mat_bf16_f32_vega(ctx, src0, src1, dst)) {
         return false;
     }
     if (!scale_fold && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-            ne11 > 32 &&
+            ne11 > 8 &&
             ggml_cuda_mul_mat_f32_f32_vega(ctx, src0, src1, dst)) {
         return false;
     }

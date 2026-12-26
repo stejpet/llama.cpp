@@ -1949,8 +1949,12 @@ ggml_tensor * llm_graph_context::build_lora_apply(
         const float adapter_scale = lora.second;
         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
 
+        ggml_tensor * lora_b = lw->b;
+        if (res->ne[0] < lora_b->ne[1]) {
+            lora_b = ggml_view_2d(ctx0, lora_b, lora_b->ne[0], res->ne[0], lora_b->nb[1], 0);
+        }
         ggml_tensor * ab_cur = ggml_mul_mat(
-                ctx0, lw->b,
+                ctx0, lora_b,
                 ggml_mul_mat(ctx0, lw->a, cur)
                 );
 

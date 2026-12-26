@@ -21,6 +21,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -2331,12 +2332,21 @@ bool llama_context::set_adapter_cvec(
 
 static std::atomic<bool> g_mtp_draft_vocab_auto_disabled { false };
 static std::atomic<int>  g_mtp_draft_vocab_oor_count     { 0 };
+static std::mutex        g_mtp_draft_vocab_win_mtx;
+static uint64_t          g_mtp_draft_vocab_win_mask      = 0;
+static int               g_mtp_draft_vocab_win_len       = 0;
+static int               g_mtp_draft_vocab_since_toggle  = 0;
 
-int64_t llama_mtp_draft_vocab_limit() {
+static int64_t llama_mtp_draft_vocab_configured() {
     static const int64_t configured = []() -> int64_t {
         const char * env = std::getenv("LLAMA_MTP_DRAFT_VOCAB");
         return env ? std::strtoll(env, nullptr, 10) : 98304;
     }();
+    return configured;
+}
+
+int64_t llama_mtp_draft_vocab_limit() {
+    const int64_t configured = llama_mtp_draft_vocab_configured();
     if (configured <= 0 || g_mtp_draft_vocab_auto_disabled.load(std::memory_order_relaxed)) {
         return 0;
     }
@@ -2348,7 +2358,7 @@ static bool llama_mtp_draft_vocab_auto_check(const llama_vocab & vocab, const ll
         return false;
     }
     const int32_t n_vocab_full = vocab.n_tokens();
-    const int64_t limit = llama_mtp_draft_vocab_limit();
+    const int64_t limit = llama_mtp_draft_vocab_configured();
     if (limit < 8192 || limit >= n_vocab_full) {
         return false;
     }
@@ -2359,28 +2369,80 @@ static bool llama_mtp_draft_vocab_auto_check(const llama_vocab & vocab, const ll
     if (strict) {
         return false;
     }
+    static const bool use_window = []() {
+        const char * env = std::getenv("LLAMA_MTP_DRAFT_VOCAB_WINDOW");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
     const int64_t n_rows = (limit / 64) * 64;
-    for (int32_t i = 0; i < n_tokens; ++i) {
-        const llama_token tok = tokens[i];
-        if ((int64_t) tok >= n_rows) {
-            const auto attr = vocab.token_get_attr(tok);
-            if ((attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNUSED)) != 0 ||
-                    vocab.is_eog(tok)) {
-                continue;
-            }
-            const int oor = g_mtp_draft_vocab_oor_count.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (oor >= 4) {
-                bool expected = false;
-                if (g_mtp_draft_vocab_auto_disabled.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
-                    LLAMA_LOG_WARN("MTP draft vocab slice (K=%" PRId64 ") auto-disabled after %d out-of-range tokens (latest %d >= %" PRId64
-                                  "); switching to full vocab (%d) for CJK/rare-token coverage\n",
-                                  limit, oor, (int) tok, n_rows, (int) n_vocab_full);
+    if (!use_window) {
+        if (g_mtp_draft_vocab_auto_disabled.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            const llama_token tok = tokens[i];
+            if ((int64_t) tok >= n_rows) {
+                const auto attr = vocab.token_get_attr(tok);
+                if ((attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNUSED)) != 0 ||
+                        vocab.is_eog(tok)) {
+                    continue;
                 }
-                return true;
+                const int oor = g_mtp_draft_vocab_oor_count.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (oor >= 4) {
+                    bool expected = false;
+                    if (g_mtp_draft_vocab_auto_disabled.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
+                        LLAMA_LOG_WARN("MTP draft vocab slice (K=%" PRId64 ") auto-disabled after %d out-of-range tokens (latest %d >= %" PRId64
+                                      "); switching to full vocab (%d) for CJK/rare-token coverage\n",
+                                      limit, oor, (int) tok, n_rows, (int) n_vocab_full);
+                    }
+                    return true;
+                }
             }
         }
+        return false;
     }
-    return false;
+
+    // Sliding 64-token rate detector: immune to sparse symbols/unicode in long English/code prompts,
+    // disables immediately on CJK/rare-token workloads (>=6/64 = 9.4%), and re-enables when back to <=1/64.
+    const int32_t start = (n_tokens > 8 && n_tokens > 64) ? (n_tokens - 64) : 0;
+    std::lock_guard<std::mutex> lk(g_mtp_draft_vocab_win_mtx);
+    bool toggled = false;
+    bool disabled = g_mtp_draft_vocab_auto_disabled.load(std::memory_order_relaxed);
+    llama_token last_oor_tok = -1;
+    for (int32_t i = start; i < n_tokens; ++i) {
+        const llama_token tok = tokens[i];
+        const auto attr = vocab.token_get_attr(tok);
+        if ((attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNUSED)) != 0 ||
+                vocab.is_eog(tok)) {
+            continue;
+        }
+        const bool is_oor = ((int64_t) tok >= n_rows);
+        if (is_oor) {
+            last_oor_tok = tok;
+        }
+        g_mtp_draft_vocab_win_mask = (g_mtp_draft_vocab_win_mask << 1) | (is_oor ? 1ULL : 0ULL);
+        if (g_mtp_draft_vocab_win_len < 64) {
+            ++g_mtp_draft_vocab_win_len;
+        }
+        ++g_mtp_draft_vocab_since_toggle;
+        const int oor_in_win = __builtin_popcountll(g_mtp_draft_vocab_win_mask);
+        if (!disabled && oor_in_win >= 6) {
+            disabled = true;
+            g_mtp_draft_vocab_auto_disabled.store(true, std::memory_order_relaxed);
+            g_mtp_draft_vocab_since_toggle = 0;
+            toggled = true;
+            LLAMA_LOG_WARN("MTP draft vocab slice (K=%" PRId64 ") auto-disabled (%d/%d recent tokens >= %" PRId64 ", latest %d"
+                          "); switching to full vocab (%d) for CJK/rare-token coverage\n",
+                          limit, oor_in_win, g_mtp_draft_vocab_win_len, n_rows, (int) last_oor_tok, (int) n_vocab_full);
+        } else if (disabled && g_mtp_draft_vocab_since_toggle >= 64 && g_mtp_draft_vocab_win_len >= 64 && oor_in_win == 0) {
+            disabled = false;
+            g_mtp_draft_vocab_auto_disabled.store(false, std::memory_order_relaxed);
+            g_mtp_draft_vocab_since_toggle = 0;
+            toggled = true;
+            LLAMA_LOG_INFO("MTP draft vocab slice (K=%" PRId64 ") auto-re-enabled (%d/%d recent tokens >= %" PRId64 ")\n",
+                          limit, oor_in_win, g_mtp_draft_vocab_win_len, n_rows);
+        }
+    }
+    return toggled;
 }
 
 static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers);
