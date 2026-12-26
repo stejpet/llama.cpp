@@ -944,7 +944,13 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    static const bool use_pool_range_mask = []() {
+        const char * env = std::getenv("LLAMA_QWEN4_POOL_RANGE_MASK");
+        return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+    }();
+    inp->pool_mask  = use_pool_range_mask
+        ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens)
+        : ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
