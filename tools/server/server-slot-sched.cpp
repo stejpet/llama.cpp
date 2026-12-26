@@ -7,6 +7,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <thread>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -694,6 +695,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
+            recycle_put(recycle_main, std::move(it->data.main));
+            recycle_put(recycle_drft, std::move(it->data.drft));
             it = states.erase(it);
         } else {
             ++it;
@@ -701,6 +704,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     if (limit_size > 0) {
+        recycle_trim(state_size_new);
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
@@ -713,11 +717,28 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     common_state_data state_data_tgt;
     common_state_data state_data_dft;
 
-    // check if we can allocate enough memory for the new state
+    // check if we can allocate enough memory for the new state (prefer pre-faulted recycled buffers)
     try {
-        state_data_tgt.resize(state_size_tgt);
-        state_data_dft.resize(state_size_dft);
+        if (!recycle_take(recycle_main, state_size_tgt, state_data_tgt)) {
+            // reserve small virtual headroom (demand-paged, 0 extra RSS until grown into) so multi-turn
+            // saves reuse the same pre-faulted buffer without reallocating on every small turn growth
+            const size_t slack = state_size_tgt >= 16ULL * 1024 * 1024
+                ? std::min<size_t>(state_size_tgt / 16, 32ULL * 1024 * 1024) : 0;
+            if (slack > 0 && (limit_size == 0 || size() + state_size_new + slack <= limit_size)) {
+                state_data_tgt.reserve(state_size_tgt + slack);
+            }
+            state_data_tgt.resize(state_size_tgt);
+        }
+        if (!recycle_take(recycle_drft, state_size_dft, state_data_dft)) {
+            const size_t slack = state_size_dft >= 8ULL * 1024 * 1024
+                ? std::min<size_t>(state_size_dft / 16, 16ULL * 1024 * 1024) : 0;
+            if (slack > 0 && (limit_size == 0 || size() + state_size_new + slack <= limit_size)) {
+                state_data_dft.reserve(state_size_dft + slack);
+            }
+            state_data_dft.resize(state_size_dft);
+        }
     } catch (const std::bad_alloc & e) {
+        recycle_clear();
         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
 
         limit_size = std::max<size_t>(1, 0.4*size());
@@ -840,28 +861,34 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         {
-            const auto & data = it_best->data.main;
+            const auto & data_tgt = it_best->data.main;
+            const auto & data_dft = it_best->data.drft;
+            const size_t size_tgt = data_tgt.size();
+            const size_t size_dft = ctx_dft ? data_dft.size() : 0;
 
-            const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
-            if (n != size) {
-                SRV_ERR("failed to restore state with size %zu\n", size);
+            size_t n_tgt = 0;
+            size_t n_dft = 0;
+            if (ctx_dft && size_dft > 0) {
+                std::thread th_dft([&]() {
+                    n_dft = llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), size_dft, id_slot, 0);
+                });
+                n_tgt = llama_state_seq_set_data_ext(ctx_tgt, data_tgt.data(), size_tgt, id_slot, 0);
+                th_dft.join();
+            } else {
+                n_tgt = llama_state_seq_set_data_ext(ctx_tgt, data_tgt.data(), size_tgt, id_slot, 0);
+                if (ctx_dft) {
+                    n_dft = llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), size_dft, id_slot, 0);
+                }
+            }
+            if (n_tgt != size_tgt) {
+                SRV_ERR("failed to restore state with size %zu\n", size_tgt);
 
                 return false;
             }
-        }
+            if (ctx_dft && n_dft != size_dft) {
+                SRV_WRN("failed to restore state with size %zu\n", size_dft);
 
-        {
-            const auto & data = it_best->data.drft;
-
-            if (ctx_dft) {
-                const size_t size = data.size();
-                const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
-                if (n != size) {
-                    SRV_WRN("failed to restore state with size %zu\n", size);
-
-                    return false;
-                }
+                return false;
             }
         }
 
@@ -874,6 +901,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         prompt = std::move(it_best->prompt);
 
+        recycle_put(recycle_main, std::move(it_best->data.main));
+        recycle_put(recycle_drft, std::move(it_best->data.drft));
         states.erase(it_best);
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
@@ -884,6 +913,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
 void server_prompt_cache::update() {
     if (limit_size > 0) {
+        recycle_trim();
         while (!states.empty() && size() > limit_size) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 

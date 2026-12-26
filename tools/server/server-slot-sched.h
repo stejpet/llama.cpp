@@ -212,6 +212,71 @@ private:
     void save_to_disk(const server_prompt_cache_state & state);
 
     void pop_oldest();
+
+    static constexpr size_t recycle_max_entries = 4;
+
+    size_t recycle_bytes() const {
+        size_t total = 0;
+        for (const auto & b : recycle_main) total += b.capacity();
+        for (const auto & b : recycle_drft) total += b.capacity();
+        return total;
+    }
+
+    void recycle_clear() {
+        recycle_main.clear();
+        recycle_drft.clear();
+    }
+
+    void recycle_trim(size_t extra_needed = 0) {
+        if (limit_size == 0) {
+            return;
+        }
+        while ((!recycle_main.empty() || !recycle_drft.empty()) && size() + recycle_bytes() + extra_needed > limit_size) {
+            if (!recycle_main.empty()) {
+                recycle_main.erase(recycle_main.begin());
+            } else {
+                recycle_drft.erase(recycle_drft.begin());
+            }
+        }
+    }
+
+    void recycle_put(std::vector<common_state_data> & pool, common_state_data && buf) {
+        if (buf.capacity() < 1024ULL * 1024) {
+            return;
+        }
+        buf.clear();
+        if (pool.size() >= recycle_max_entries) {
+            pool.erase(pool.begin());
+        }
+        pool.push_back(std::move(buf));
+        recycle_trim();
+    }
+
+    static bool recycle_take(std::vector<common_state_data> & pool, size_t need, common_state_data & out) {
+        if (need == 0) {
+            return true;
+        }
+        const size_t max_cap = std::max<size_t>(need * 2, need + 64ULL * 1024 * 1024);
+        size_t best_idx = pool.size();
+        size_t best_cap = SIZE_MAX;
+        for (size_t i = 0; i < pool.size(); ++i) {
+            const size_t cap = pool[i].capacity();
+            if (cap >= need && cap <= max_cap && cap < best_cap) {
+                best_cap = cap;
+                best_idx = i;
+            }
+        }
+        if (best_idx < pool.size()) {
+            out = std::move(pool[best_idx]);
+            pool.erase(pool.begin() + best_idx);
+            out.resize(need);
+            return true;
+        }
+        return false;
+    }
+
+    std::vector<common_state_data> recycle_main;
+    std::vector<common_state_data> recycle_drft;
 };
 
 // what the scheduler needs to know about a slot

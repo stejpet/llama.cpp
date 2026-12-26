@@ -1369,9 +1369,16 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+#ifdef GGML_USE_HIP
+static std::mutex g_hip_tensor_n_mtx[GGML_CUDA_MAX_DEVICES];
+#endif
+
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+#ifdef GGML_USE_HIP
+    std::lock_guard<std::mutex> dev_lock(g_hip_tensor_n_mtx[ctx->device]);
+#endif
     ggml_cuda_set_device(ctx->device);
 #ifdef GGML_USE_HIP
     ggml_hip_dev_h2d_flush(ctx->device);
@@ -1400,6 +1407,9 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+#ifdef GGML_USE_HIP
+    std::lock_guard<std::mutex> dev_lock(g_hip_tensor_n_mtx[ctx->device]);
+#endif
     ggml_cuda_set_device(ctx->device);
 #ifdef GGML_USE_HIP
     ggml_hip_dev_h2d_flush(ctx->device);

@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -647,7 +648,17 @@ void ggml_backend_tensor_set_n(struct ggml_tensor * const * tensors, const void 
             return tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
         }, groups);
 
-        for (size_t g = 0; g < groups.size(); g++) {
+        size_t total_bytes = 0;
+        for (size_t i = 0; i < n_tensors; i++) {
+            total_bytes += sizes[i];
+        }
+        static const bool parallel_enabled = []() {
+            const char * env = getenv("GGML_BACKEND_BATCH_PARALLEL");
+            return !(env != nullptr && atoi(env) == 0);
+        }();
+        const bool use_parallel = parallel_enabled && groups.size() > 1 && (total_bytes >= 256 * 1024 || n_tensors >= 32);
+
+        auto run_group = [&](size_t g) {
             std::vector<ggml_tensor *> g_tensors;
             std::vector<size_t> g_offsets;
             std::vector<size_t> g_sizes;
@@ -665,6 +676,22 @@ void ggml_backend_tensor_set_n(struct ggml_tensor * const * tensors, const void 
             }
 
             ggml_backend_tensor_set_n(g_tensors.data(), data, g_offsets.data(), g_sizes.data(), g_data_offsets.data(), g_tensors.size());
+        };
+
+        if (use_parallel) {
+            std::vector<std::thread> workers;
+            workers.reserve(groups.size() - 1);
+            for (size_t g = 1; g < groups.size(); g++) {
+                workers.emplace_back(run_group, g);
+            }
+            run_group(0);
+            for (auto & th : workers) {
+                th.join();
+            }
+        } else {
+            for (size_t g = 0; g < groups.size(); g++) {
+                run_group(g);
+            }
         }
         return;
     }
@@ -721,7 +748,34 @@ void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void 
             return tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
         }, groups);
 
-        for (size_t g = 0; g < groups.size(); g++) {
+        size_t total_bytes = 0;
+        for (size_t i = 0; i < n_tensors; i++) {
+            total_bytes += sizes[i];
+        }
+        static const bool parallel_enabled = []() {
+            const char * env = getenv("GGML_BACKEND_BATCH_PARALLEL");
+            return !(env != nullptr && atoi(env) == 0);
+        }();
+        bool use_parallel = parallel_enabled && groups.size() > 1 && (total_bytes >= 256 * 1024 || n_tensors >= 32);
+        if (use_parallel) {
+            // Ensure host destination slices across groups do not overlap before writing concurrently.
+            std::vector<std::pair<size_t, size_t>> spans;
+            spans.reserve(n_tensors);
+            for (size_t i = 0; i < n_tensors; i++) {
+                if (sizes[i] > 0) {
+                    spans.emplace_back(data_offsets[i], data_offsets[i] + sizes[i]);
+                }
+            }
+            std::sort(spans.begin(), spans.end());
+            for (size_t i = 1; i < spans.size(); i++) {
+                if (spans[i].first < spans[i - 1].second) {
+                    use_parallel = false;
+                    break;
+                }
+            }
+        }
+
+        auto run_group = [&](size_t g) {
             std::vector<const ggml_tensor *> g_tensors;
             std::vector<size_t> g_offsets;
             std::vector<size_t> g_sizes;
@@ -739,6 +793,22 @@ void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void 
             }
 
             ggml_backend_tensor_get_n(g_tensors.data(), data, g_offsets.data(), g_sizes.data(), g_data_offsets.data(), g_tensors.size());
+        };
+
+        if (use_parallel) {
+            std::vector<std::thread> workers;
+            workers.reserve(groups.size() - 1);
+            for (size_t g = 1; g < groups.size(); g++) {
+                workers.emplace_back(run_group, g);
+            }
+            run_group(0);
+            for (auto & th : workers) {
+                th.join();
+            }
+        } else {
+            for (size_t g = 0; g < groups.size(); g++) {
+                run_group(g);
+            }
         }
         return;
     }

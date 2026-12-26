@@ -5,8 +5,12 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <vector>
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
 struct ggml_cuda_batch_copy_descriptor {
     const unsigned char * src;
     unsigned char * dst;
@@ -52,6 +56,7 @@ static __global__ void ggml_cuda_batch_copy_kernel(const ggml_cuda_batch_copy_de
     }
 }
 
+#if !defined(GGML_USE_HIP)
 struct ggml_cuda_batch_copy_mapping {
     void * host = nullptr;
     unsigned char * device = nullptr;
@@ -82,12 +87,238 @@ struct ggml_cuda_batch_copy_mapping {
         }
     }
 };
-#endif
+#endif // !defined(GGML_USE_HIP)
+#endif // !defined(GGML_USE_MUSA)
+
+#if defined(GGML_USE_HIP)
+namespace {
+
+struct ggml_hip_batch_copy_pool {
+    static constexpr size_t stage_bytes = 4 * 1024 * 1024;
+    static constexpr size_t max_descs   = 4096;
+
+    std::mutex mtx;
+    bool initialized = false;
+    bool failed      = false;
+
+    unsigned char * d_stage = nullptr;
+    unsigned char * h_stage = nullptr;
+    ggml_cuda_batch_copy_descriptor * d_desc = nullptr;
+    ggml_cuda_batch_copy_descriptor * h_desc = nullptr;
+
+    bool ensure_init(int device) {
+        if (initialized) {
+            return true;
+        }
+        if (failed) {
+            return false;
+        }
+        ggml_cuda_set_device(device);
+        const size_t desc_bytes = max_descs * sizeof(ggml_cuda_batch_copy_descriptor);
+        if (cudaMalloc((void **) &d_stage, stage_bytes) != cudaSuccess ||
+            cudaMallocHost((void **) &h_stage, stage_bytes) != cudaSuccess ||
+            cudaMalloc((void **) &d_desc, desc_bytes) != cudaSuccess ||
+            cudaMallocHost((void **) &h_desc, desc_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (d_stage) { (void) cudaFree(d_stage); d_stage = nullptr; }
+            if (h_stage) { (void) cudaFreeHost(h_stage); h_stage = nullptr; }
+            if (d_desc)  { (void) cudaFree(d_desc); d_desc = nullptr; }
+            if (h_desc)  { (void) cudaFreeHost(h_desc); h_desc = nullptr; }
+            failed = true;
+            return false;
+        }
+        initialized = true;
+        return true;
+    }
+};
+
+static ggml_hip_batch_copy_pool g_hip_batch_copy_pools[GGML_CUDA_MAX_DEVICES];
+
+static bool ggml_hip_batch_copy_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_HIP_BATCH_COPY");
+        return !(env != nullptr && std::atoi(env) == 0);
+    }();
+    return enabled;
+}
+
+static bool ggml_hip_copy_tensor_n(int device, cudaMemcpyKind direction,
+        const ggml_tensor * const * tensors, const void * const * data, const size_t * offsets,
+        const size_t * sizes, size_t n_tensors) {
+    if (!ggml_hip_batch_copy_enabled() || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    const bool to_host = (direction == cudaMemcpyDeviceToHost);
+    constexpr size_t min_small_reads = 32;
+    constexpr size_t max_small_bytes = 512 * 1024;
+
+    size_t n_small = 0;
+    size_t n_nonempty = 0;
+    for (size_t i = 0; i < n_tensors; ++i) {
+        if (sizes[i] == 0) {
+            continue;
+        }
+        ++n_nonempty;
+        if (sizes[i] <= max_small_bytes) {
+            ++n_small;
+        }
+    }
+    if (n_nonempty == 0) {
+        return true;
+    }
+    if (n_small < min_small_reads) {
+        return false;
+    }
+
+    // Preserve exact ordered copy semantics if any destination ranges overlap.
+    std::vector<std::pair<uintptr_t, uintptr_t>> dst_ranges;
+    dst_ranges.reserve(n_nonempty);
+    for (size_t i = 0; i < n_tensors; ++i) {
+        if (sizes[i] == 0) {
+            continue;
+        }
+        const uintptr_t dst = to_host ? (uintptr_t) data[i] : (uintptr_t) tensors[i]->data + offsets[i];
+        GGML_ASSERT(dst <= UINTPTR_MAX - sizes[i]);
+        dst_ranges.emplace_back(dst, dst + sizes[i]);
+    }
+    std::sort(dst_ranges.begin(), dst_ranges.end());
+    for (size_t i = 1; i < dst_ranges.size(); ++i) {
+        if (dst_ranges[i].first < dst_ranges[i - 1].second) {
+            return false;
+        }
+    }
+
+    auto & pool = g_hip_batch_copy_pools[device];
+    std::lock_guard<std::mutex> lock(pool.mtx);
+    if (!pool.ensure_init(device)) {
+        return false;
+    }
+
+    ggml_cuda_set_device(device);
+    const int threads = 256;
+    const size_t nsm = ggml_cuda_info().devices[device].nsm;
+
+    struct host_slice {
+        unsigned char * host_ptr;
+        size_t stage_off;
+        size_t size;
+    };
+    std::vector<host_slice> slices;
+    slices.reserve(std::min<size_t>(n_small, ggml_hip_batch_copy_pool::max_descs));
+
+    auto flush_small = [&](size_t cnt, size_t packed_bytes) {
+        if (cnt == 0) {
+            return;
+        }
+        const size_t blocks_per_copy = std::min<size_t>(UINT16_MAX, std::max<size_t>(1, (nsm + cnt - 1) / cnt));
+        const dim3 blocks((unsigned int) cnt, (unsigned int) blocks_per_copy);
+        if (to_host) {
+            CUDA_CHECK(cudaMemcpyAsync(pool.d_desc, pool.h_desc, cnt * sizeof(pool.h_desc[0]),
+                                       cudaMemcpyHostToDevice, cudaStreamPerThread));
+            ggml_cuda_batch_copy_kernel<<<blocks, threads, 0, cudaStreamPerThread>>>(pool.d_desc, cnt);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaMemcpyAsync(pool.h_stage, pool.d_stage, packed_bytes,
+                                       cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+            // Coalesce contiguous host destination spans into bulk memcpy calls.
+            size_t k = 0;
+            while (k < slices.size()) {
+                unsigned char * dst0 = slices[k].host_ptr;
+                const size_t off0 = slices[k].stage_off;
+                size_t len = slices[k].size;
+                ++k;
+                while (k < slices.size() &&
+                       slices[k].host_ptr == dst0 + len &&
+                       slices[k].stage_off == off0 + len) {
+                    len += slices[k].size;
+                    ++k;
+                }
+                std::memcpy(dst0, pool.h_stage + off0, len);
+            }
+        } else {
+            // Coalesce contiguous host source spans into bulk memcpy calls into pinned h_stage.
+            size_t k = 0;
+            while (k < slices.size()) {
+                const unsigned char * src0 = slices[k].host_ptr;
+                const size_t off0 = slices[k].stage_off;
+                size_t len = slices[k].size;
+                ++k;
+                while (k < slices.size() &&
+                       slices[k].host_ptr == src0 + len &&
+                       slices[k].stage_off == off0 + len) {
+                    len += slices[k].size;
+                    ++k;
+                }
+                std::memcpy(pool.h_stage + off0, src0, len);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(pool.d_stage, pool.h_stage, packed_bytes,
+                                       cudaMemcpyHostToDevice, cudaStreamPerThread));
+            CUDA_CHECK(cudaMemcpyAsync(pool.d_desc, pool.h_desc, cnt * sizeof(pool.h_desc[0]),
+                                       cudaMemcpyHostToDevice, cudaStreamPerThread));
+            ggml_cuda_batch_copy_kernel<<<blocks, threads, 0, cudaStreamPerThread>>>(pool.d_desc, cnt);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
+        slices.clear();
+    };
+
+    size_t cnt = 0;
+    size_t packed_bytes = 0;
+    bool has_large = false;
+
+    for (size_t i = 0; i < n_tensors; ++i) {
+        const size_t sz = sizes[i];
+        if (sz == 0) {
+            continue;
+        }
+        if (sz > max_small_bytes) {
+            has_large = true;
+            continue;
+        }
+        // Align each packed slice to 16 bytes when it fits to maximize vectorized GPU copy throughput.
+        const size_t aligned_off = (packed_bytes + 15) & ~size_t(15);
+        // Only pad if the host pointer is also not contiguous with the previous slice; otherwise keep tight
+        // so host memcpy coalescing merges adjacent runs!
+        const bool host_contig = !slices.empty() &&
+            ((unsigned char *) data[i] == slices.back().host_ptr + slices.back().size);
+        const size_t next_off = host_contig ? packed_bytes : aligned_off;
+
+        if (cnt >= ggml_hip_batch_copy_pool::max_descs || next_off + sz > ggml_hip_batch_copy_pool::stage_bytes) {
+            flush_small(cnt, packed_bytes);
+            cnt = 0;
+            packed_bytes = 0;
+        }
+        const size_t off = (cnt == 0) ? 0 : (host_contig ? packed_bytes : ((packed_bytes + 15) & ~size_t(15)));
+        auto * dev_ptr = (unsigned char *) tensors[i]->data + offsets[i];
+        auto * stage_ptr = pool.d_stage + off;
+        pool.h_desc[cnt++] = { to_host ? dev_ptr : stage_ptr, to_host ? stage_ptr : dev_ptr, sz };
+        slices.push_back({ (unsigned char *) const_cast<void *>(data[i]), off, sz });
+        packed_bytes = off + sz;
+    }
+    flush_small(cnt, packed_bytes);
+
+    if (has_large) {
+        for (size_t i = 0; i < n_tensors; ++i) {
+            if (sizes[i] > max_small_bytes) {
+                void * host = const_cast<void *>(data[i]);
+                void * tensor = (char *) tensors[i]->data + offsets[i];
+                CUDA_CHECK(cudaMemcpyAsync(to_host ? host : tensor, to_host ? tensor : host,
+                                           sizes[i], direction, cudaStreamPerThread));
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    }
+
+    return true;
+}
+
+} // namespace
+#endif // defined(GGML_USE_HIP)
 
 static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
         const ggml_tensor * const * tensors, const void * const * data, const size_t * offsets,
         const size_t * sizes, size_t n_tensors) {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+#if defined(GGML_USE_MUSA)
     GGML_UNUSED(device);
     GGML_UNUSED(direction);
     GGML_UNUSED(tensors);
@@ -96,6 +327,8 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     GGML_UNUSED(sizes);
     GGML_UNUSED(n_tensors);
     return false;
+#elif defined(GGML_USE_HIP)
+    return ggml_hip_copy_tensor_n(device, direction, tensors, data, offsets, sizes, n_tensors);
 #else
     const bool to_host = direction == cudaMemcpyDeviceToHost;
     // Provisional dispatch values based on experiments.
