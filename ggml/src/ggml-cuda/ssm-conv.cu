@@ -136,24 +136,33 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
     }
 }
 
-// the arithmetic of ssm_conv<float, true, ...>, column k of [window | x] is read from where it is stored
-template <size_t split_d_inner, size_t d_conv>
-static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, const float * w_ptr, const int src1_nb1,
-                                          float * dst, const int dst_nb1, const int dst_nb2, const int64_t n_t) {
+// the arithmetic of ssm_conv<T, true, ...>, column k of [window | x] is read from where it is stored
+// the window is rounded to T as the copy of the state to T does
+static constexpr int64_t conv_state_seg = 64;
+
+template <typename T, size_t split_d_inner, size_t d_conv>
+static __global__ void ssm_conv_state(const ggml_cuda_ssm_conv_state<T> args, const float * w_ptr, const int src1_nb1,
+                                      T * dst, const int dst_nb1, const int dst_nb2, const int64_t n_t) {
     ggml_cuda_pdl_lc();
     const int tid  = threadIdx.x;
     const int bidx = blockIdx.x;
     const int bidy = blockIdx.y;
 
+    const int64_t t_begin = (int64_t) blockIdx.z * conv_state_seg;
+    const int64_t t_end   = min(n_t, t_begin + conv_state_seg);
+    if (t_begin >= n_t) {
+        return;
+    }
+
     const int64_t c = (int64_t) bidy * split_d_inner + tid;
 
     const int stride_w = src1_nb1 / sizeof(float);
-    const int stride_y = dst_nb1 / sizeof(float);
+    const int stride_y = dst_nb1 / sizeof(T);
 
     const float * w_block = w_ptr + bidy * split_d_inner * stride_w;
-    float *       y_block = (float *) ((char *) dst + bidx * dst_nb2) + bidy * split_d_inner;
+    T *           y_block = (T *) ((char *) dst + bidx * dst_nb2) + bidy * split_d_inner;
     const float * s_seq   = args.state + bidx * args.state_ss + c * args.state_sc;
-    const float * x_seq   = args.x + bidx * args.x_ss + c;
+    const T *     x_seq   = args.x + bidx * args.x_ss + c;
 
     float x[d_conv] = { 0.0f };
     float w[d_conv] = { 0.0f };
@@ -164,26 +173,28 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
         w[j] = w_block[tid * stride_w + j];
     }
 
-    // the store can write the columns of the window, read them first
+    // only tile 0 reads window columns, and reads them before writing the state store
     float win[d_conv - 1];
+    if (t_begin == 0) {
 #pragma unroll
-    for (size_t j = 0; j < d_conv - 1; j++) {
-        const int64_t jc = args.cols ? args.cols[bidx * args.cols_ss + j] : j;
-        win[j] = s_seq[jc * args.state_sj];
+        for (size_t j = 0; j < d_conv - 1; j++) {
+            const int64_t jc = args.cols ? args.cols[bidx * args.cols_ss + j] : j;
+            win[j] = ggml_cuda_cast<float>(ggml_cuda_cast<T>(s_seq[jc * args.state_sj]));
+        }
     }
 
     const auto col = [&](const int64_t k) -> float {
-        return k < (int64_t) d_conv - 1 ? win[k] : x_seq[(k - ((int64_t) d_conv - 1)) * args.x_st];
+        return k < (int64_t) d_conv - 1 ? win[k] : ggml_cuda_cast<float>(x_seq[(k - ((int64_t) d_conv - 1)) * args.x_st]);
     };
 
     const float b = 0.0f;
 
-    for (int64_t i = 0; i < n_t; i++) {
+    for (int64_t i = t_begin; i < t_end; i++) {
         float sumf = 0.0f;
 
-        if (i == 0) {
+        if (i == t_begin) {
             for (size_t j = 0; j < d_conv; j++) {
-                x[j] = col(j);
+                x[(i + j) % d_conv] = col(i + j);
             }
         } else {
             x[(i - 1) % d_conv] = col(i + d_conv - 1);
@@ -194,9 +205,12 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
             sumf += x[(i + j) % d_conv] * w[j];
         }
         sumf += b;
-        y_block[i * stride_y + tid] = ggml_cuda_op_silu_single(sumf);
+        y_block[i * stride_y + tid] = ggml_cuda_cast<T>(ggml_cuda_op_silu_single(sumf));
     }
 
+    if (t_begin > 0) {
+        return;
+    }
     float *       store = args.store + bidx * args.store_ss + c * args.store_sc;
     const int64_t first = (int64_t) d_conv - 1 + n_t - args.n_dst;
     for (int64_t k = 0; k < args.n_dst; k++) {
@@ -204,12 +218,13 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
     }
 }
 
+#if defined(GGML_USE_HIP)
 // High-throughput prefill fused ssm_conv + silu reading [state | x] directly in [C, n_t, S] layout (n_t > 32):
 // Eliminates concat_dim0_transpose_src1_u32_flat (36.1 ms) + 16 MB temp buffer + ssm_conv_long_token (43.1 ms)!
 // Zero LDS, 100% coalesced channel-major reads & writes, race-free via stream-ordered ssm_conv_state_store_f32 epilogue.
 template <size_t split_d_inner, size_t d_conv, int64_t split_n_t>
 static __global__ void ssm_conv_state_long_f32(
-        const ggml_cuda_ssm_conv_state args,
+        const ggml_cuda_ssm_conv_state<float> args,
         const float * __restrict__ w_ptr,
         const int src1_nb1,
         float * __restrict__ dst,
@@ -275,7 +290,7 @@ static __global__ void ssm_conv_state_long_f32(
 
 template <size_t threads, size_t d_conv, int64_t split_n_t>
 static __global__ void ssm_conv_state_long_f32_vec4(
-        const ggml_cuda_ssm_conv_state args,
+        const ggml_cuda_ssm_conv_state<float> args,
         const float * __restrict__ w_ptr,
         const int src1_nb1,
         float * __restrict__ dst,
@@ -368,7 +383,7 @@ static __global__ void ssm_conv_state_long_f32_vec4(
 
 template <size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv_state_store_f32(
-        const ggml_cuda_ssm_conv_state args,
+        const ggml_cuda_ssm_conv_state<float> args,
         const int64_t n_t) {
     const int tid  = threadIdx.x;
     const int bidx = blockIdx.x;
@@ -383,7 +398,10 @@ static __global__ void ssm_conv_state_store_f32(
     }
 }
 
-void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst) {
+#endif
+
+template <typename T>
+void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state<T> & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst) {
     const int64_t nc  = conv_w->ne[0];
     const int64_t nr  = silu_dst->ne[0];
     const int64_t n_t = silu_dst->ne[1];
@@ -393,42 +411,53 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
 
     GGML_ASSERT(nc == 4 && nr % threads == 0);
     GGML_ASSERT(args.n_dst >= 1 && args.n_dst <= nc - 1 + n_t);
+    GGML_ASSERT(n_t <= conv_state_seg || args.n_dst <= n_t);
     GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && conv_w->nb[0] == sizeof(float));
-    GGML_ASSERT(silu_dst->type == GGML_TYPE_F32 && silu_dst->nb[0] == sizeof(float));
+    GGML_ASSERT(silu_dst->nb[0] == sizeof(T));
 
-    if (n_t <= 32) {
-        const dim3 blocks(n_s, nr / threads, 1);
-        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
-        ggml_cuda_kernel_launch(ssm_conv_state_f32<threads, 4>, launch_params, args, (const float *) conv_w->data, (int) conv_w->nb[1],
-                                (float *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
-    } else {
-        GGML_ASSERT(n_t >= args.n_dst);
-        constexpr int64_t split_n_t = 32;
-        const int64_t ny_store = nr / threads;
-        const dim3 blocks_store(n_s, ny_store, 1);
-        const bool can_vec4 = (nr % 256 == 0) &&
-                              ((args.x_st & 3) == 0) && ((args.x_ss & 3) == 0) &&
-                              ((silu_dst->nb[1] & 15) == 0) && ((silu_dst->nb[2] & 15) == 0) &&
-                              ((((uintptr_t) args.x) & 15) == 0) &&
-                              ((((uintptr_t) silu_dst->data) & 15) == 0);
-        if (can_vec4) {
-            constexpr int v_threads = 64;
-            const int64_t ny_v = nr / (v_threads * 4);
-            const int64_t nz_v = (n_t + split_n_t - 1) / split_n_t;
-            const dim3 blocks_conv_v(n_s, ny_v, nz_v);
-            ssm_conv_state_long_f32_vec4<v_threads, 4, split_n_t><<<blocks_conv_v, v_threads, 0, ctx.stream()>>>(
-                args, (const float *) conv_w->data, (int) conv_w->nb[1],
-                (float *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
-        } else {
-            const int64_t nz = (n_t + split_n_t - 1) / split_n_t;
-            const dim3 blocks_conv(n_s, ny_store, nz);
-            ssm_conv_state_long_f32<threads, 4, split_n_t><<<blocks_conv, threads, 0, ctx.stream()>>>(
-                args, (const float *) conv_w->data, (int) conv_w->nb[1],
-                (float *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
+#if defined(GGML_USE_HIP)
+    if constexpr (std::is_same_v<T, float>) {
+        static const bool ssm_prefill_fuse = []() {
+            const char * e = getenv("GGML_HIP_SSM_CONV_PREFILL_FUSE");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        if (ssm_prefill_fuse && n_t > 32 && n_t >= args.n_dst) {
+            constexpr int64_t split_n_t = 32;
+            const int64_t ny_store = nr / threads;
+            const dim3 blocks_store(n_s, ny_store, 1);
+            const bool can_vec4 = (nr % 256 == 0) &&
+                                  ((args.x_st & 3) == 0) && ((args.x_ss & 3) == 0) &&
+                                  ((silu_dst->nb[1] & 15) == 0) && ((silu_dst->nb[2] & 15) == 0) &&
+                                  ((((uintptr_t) args.x) & 15) == 0) &&
+                                  ((((uintptr_t) silu_dst->data) & 15) == 0);
+            if (can_vec4) {
+                constexpr int v_threads = 64;
+                const int64_t ny_v = nr / (v_threads * 4);
+                const int64_t nz_v = (n_t + split_n_t - 1) / split_n_t;
+                const dim3 blocks_conv_v(n_s, ny_v, nz_v);
+                ssm_conv_state_long_f32_vec4<v_threads, 4, split_n_t><<<blocks_conv_v, v_threads, 0, ctx.stream()>>>(
+                    args, (const float *) conv_w->data, (int) conv_w->nb[1],
+                    (float *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
+            } else {
+                const int64_t nz = (n_t + split_n_t - 1) / split_n_t;
+                const dim3 blocks_conv(n_s, ny_store, nz);
+                ssm_conv_state_long_f32<threads, 4, split_n_t><<<blocks_conv, threads, 0, ctx.stream()>>>(
+                    args, (const float *) conv_w->data, (int) conv_w->nb[1],
+                    (float *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
+            }
+            ssm_conv_state_store_f32<threads, 4><<<blocks_store, threads, 0, ctx.stream()>>>(args, n_t);
+            return;
         }
-        ssm_conv_state_store_f32<threads, 4><<<blocks_store, threads, 0, ctx.stream()>>>(args, n_t);
     }
+#endif
+    const dim3 blocks(n_s, nr / threads, (n_t + conv_state_seg - 1) / conv_state_seg);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
+    ggml_cuda_kernel_launch(ssm_conv_state<T, threads, 4>, launch_params, args, (const float *) conv_w->data, (int) conv_w->nb[1],
+                            (T *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
 }
+
+template void ggml_cuda_op_ssm_conv_state<float>(ggml_backend_cuda_context &, const ggml_cuda_ssm_conv_state<float> &, const ggml_tensor *, ggml_tensor *);
+template void ggml_cuda_op_ssm_conv_state<nv_bfloat16>(ggml_backend_cuda_context &, const ggml_cuda_ssm_conv_state<nv_bfloat16> &, const ggml_tensor *, ggml_tensor *);
 
 template <typename T, bool apply_silu>
 static void ssm_conv_cuda(const T * src0, const float * src1, const float * bias, const int src0_nb0, const int src0_nb1,
